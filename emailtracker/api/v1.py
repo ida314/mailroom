@@ -20,11 +20,26 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 
 from .. import (annotate, classifier as classifier_mod, config, events as events_mod,
                 health, imapwrite, parse as parse_mod, publish, store)
-from ..auth import ANNOTATE, READ, WRITE, Client
+from ..auth import ANNOTATE, READ, WRITE, Client, Visibility
 from . import schemas as S
 from .deps import require_scope
 
-router = APIRouter(prefix="/v1")
+router = APIRouter(prefix="/v1", dependencies=[Depends(require_scope(READ))])
+"""Authentication is the router's default, not each route's decision.
+
+`require_scope` used to be per-route, which meant a new endpoint that forgot the annotation
+was silently public -- and the only thing standing between that and production was a test
+listing four hardcoded paths. `read` is the baseline every client holds (`auth.load`
+refuses one without it), so a write route simply adds `require_scope(WRITE)` on top.
+
+FastAPI cannot drop a router-level dependency for one route, and that is a feature here: a
+route that genuinely must be public has to be declared on `public_router`, where it is
+visible in one place and enumerable by a test. That list is currently empty, and
+/healthz and /readyz live outside /v1 entirely.
+"""
+
+# Nothing yet, and a test asserts it stays that way.
+public_router = APIRouter(prefix="/v1")
 
 MAX_LIMIT = 1000
 SNIPPET_CHARS = 300
@@ -61,7 +76,6 @@ def _annotations_conn(request: Request):
         return annotate.reader(path)
     except (annotate.AnnotationsUnavailable, sqlite3.Error):
         return None
-
 
 
 def _sync_block(conn) -> tuple[S.SyncBlock, list[S.Warning_]]:
@@ -143,7 +157,6 @@ def _summary(conn, row: sqlite3.Row, since: int, ann=None) -> S.MessageSummary:
         spf=row["spf"],
         dmarc=row["dmarc"],
         sent_tz_offset=row["sent_tz_offset"],
-
         list_id=row["list_id"] or "",
         is_own_outbound=bool(row["is_own_outbound"]),
         sent_at=row["sent_at"] or "",
@@ -262,7 +275,7 @@ def _entity_pairs(values) -> tuple[tuple[str, str], ...]:
 
 
 def _filter(
-    *, folder, state, thread_id, from_, to, domain, from_domain,
+    client: Client, *, folder, state, thread_id, from_, to, domain, from_domain,
     has_attachment, after, before, undated, q, label=None, entity=None,
 ) -> store.MessageFilter:
     """Every filter parameter, parsed once, for both the poll and search.
@@ -271,16 +284,19 @@ def _filter(
     always meant OR, and a second parameter meaning AND would be a trap that returns
     plausible non-empty wrong answers instead of an error.
     """
+    view = Visibility.of(client, label or ())
+    if view.denied:
+        # Not an empty 200. The client already knows its own permissions, so naming them
+        # leaks nothing -- and an empty page here would be a false statement about the
+        # mailbox rather than a true one about the request.
+        raise HTTPException(403, {
+            "code": "label_not_permitted",
+            "message": f"client {client.name!r} may not read those labels",
+            "detail": {"permitted": sorted(client.labels)},
+        })
 
-    """Every filter parameter, parsed once, for both the poll and search.
-
-    Repeated values of one parameter are OR; different parameters are AND. `folder=` has
-    always meant OR, and a second parameter meaning AND would be a trap that returns
-    plausible non-empty wrong answers instead of an error.
-    """
     return store.MessageFilter(
-        labels=tuple(x.strip() for x in (label or ()) if x.strip()),
-        entities=_entity_pairs(entity),
+        visible_labels=tuple(sorted(view.client_labels)) if view.restricted else None,
         folders=tuple(folder or ()),
         state=state,
         thread_ids=tuple(thread_id or ()),
@@ -291,6 +307,8 @@ def _filter(
         from_domains=tuple(
             d.strip().lower().lstrip("@") for d in (from_domain or ()) if d.strip()
         ),
+        labels=tuple(x.strip() for x in (label or ()) if x.strip()),
+        entities=_entity_pairs(entity),
         has_attachment=has_attachment,
         after_ts=_instant(after, "after"),
         before_ts=_instant(before, "before"),
@@ -362,6 +380,7 @@ def list_messages(
         raise _cursor_error(exc, conn) from exc
 
     filt = _filter(
+        client,
         folder=folder, state=state, thread_id=thread_id, from_=from_, to=to,
         domain=domain, from_domain=from_domain, has_attachment=has_attachment,
         after=after, before=before, undated=undated, q=q, label=label, entity=entity,
@@ -400,8 +419,20 @@ def list_messages(
     )
 
 
-def _lookup(conn, message_id: str) -> sqlite3.Row:
-    row = store.message_by_id(conn, message_id)
+def _lookup(conn, message_id: str, client: Optional[Client] = None) -> sqlite3.Row:
+    """The single gate for every per-message route.
+
+    A message outside a restricted client's view is a 404 with the SAME body as one that
+    never existed. A 403 would confirm the message is there, which turns
+    `GET /v1/message?id=…` into an existence oracle over the whole mailbox — and existence
+    is exactly what a label restriction protects. The rule generalises rather than breaks:
+    404 means "not in *your* view of the index"; 200 with state:"deleted" still means "was
+    in your view and is gone".
+    """
+    view = None
+    if client is not None and client.restricted:
+        view = store.MessageFilter(visible_labels=tuple(sorted(client.labels)))
+    row = store.message_by_id(conn, message_id, visible=view)
     if row is None:
         # 404 is reserved for an id that was never seen. A message that existed and is now
         # gone returns 200 with a tombstone — collapsing the two would make "you are
@@ -429,7 +460,7 @@ def get_raw(
     itself is always recoverable.
     """
     conn = _conn(request)
-    row = _lookup(conn, message_id)
+    row = _lookup(conn, message_id, client)
     raw, sha = _raw_bytes(conn, row)
 
     etag = f'"{sha}"' if sha else None
@@ -454,7 +485,7 @@ def get_attachment(
     Nothing is stored twice: the index holds the metadata, the mail file holds the bytes.
     """
     conn = _conn(request)
-    row = _lookup(conn, message_id)
+    row = _lookup(conn, message_id, client)
     meta = conn.execute(
         "SELECT * FROM attachments WHERE mid = ? AND part_path = ?",
         (row["mid"], part),
@@ -562,7 +593,7 @@ def get_annotations(
     client: Annotated[Client, Depends(require_scope(READ))],
 ) -> dict:
     conn = _conn(request)
-    row = _lookup(conn, message_id)
+    row = _lookup(conn, message_id, client)
     ann = _annotations_conn(request)
     if ann is None:
         raise HTTPException(503, {
@@ -600,7 +631,7 @@ def put_label(
     source: str = Query("manual", pattern="^(manual|rule|llm|import)$"),
 ) -> dict:
     conn = _conn(request)
-    row = _lookup(conn, message_id)
+    row = _lookup(conn, message_id, client)
     ann_conn = _writable_annotations(request)
     changed = annotate.set_label(ann_conn, row["id"], label, source=source,
                                  actor=client.name, confidence=confidence)
@@ -624,7 +655,7 @@ def delete_label(
     same reason a tombstoned message_files row keeps its folder.
     """
     conn = _conn(request)
-    row = _lookup(conn, message_id)
+    row = _lookup(conn, message_id, client)
     ann_conn = _writable_annotations(request)
     changed = annotate.remove_label(ann_conn, row["id"], label, source=source,
                                     actor=client.name)
@@ -650,7 +681,7 @@ def set_flags(
     the next sync the response overlays the change and reports `flags_pending: true`.
     """
     conn = store.reader(request.app.state.db_path)
-    row = _lookup(conn, message_id)
+    row = _lookup(conn, message_id, client)
     writer = _writer(request)
     folder = _target_folder(conn, row, body.folder)
 
@@ -696,7 +727,7 @@ def move_message(
     destroy mail in one HTTP call.
     """
     conn = store.reader(request.app.state.db_path)
-    row = _lookup(conn, message_id)
+    row = _lookup(conn, message_id, client)
     writer = _writer(request)
     source = _target_folder(conn, row, body.source)
 
@@ -732,7 +763,7 @@ def get_message(
     include_headers: bool = False,
 ) -> S.MessageDetail:
     conn = _conn(request)
-    row = _lookup(conn, message_id)
+    row = _lookup(conn, message_id, client)
     base = _summary(conn, row, since=-1,
                     ann=_annotations_conn(request)).model_dump(by_alias=True)
     detail = S.MessageDetail(**base)
@@ -869,6 +900,7 @@ def search(
     """
     conn = _conn(request)
     filt = _filter(
+        client,
         folder=folder, state=state, thread_id=thread_id, from_=from_, to=to,
         domain=domain, from_domain=from_domain, has_attachment=has_attachment,
         after=after, before=before, undated=undated, q=q, label=label, entity=entity,
@@ -886,7 +918,7 @@ def search(
 
     sync, _ = _sync_block(conn)
     return {
-        "results": [_summary(conn, r, since=-1).model_dump(by_alias=True)
+        "results": [_summary(conn, r, since=-1, ann=ann).model_dump(by_alias=True)
                     for r in rows],
         "total": total,
         "limit": limit,
@@ -902,19 +934,30 @@ def get_thread(
     client: Annotated[Client, Depends(require_scope(READ))],
 ) -> dict:
     conn = _conn(request)
+    # Restricted the same way as everything else, and in the query rather than after it: a
+    # thread is a set of messages, and returning the ones a caller may not read because
+    # they happen to share a thread id with one it may would be the widest hole here.
+    filt = store.MessageFilter(
+        thread_ids=(thread_id,),
+        visible_labels=tuple(sorted(client.labels)) if client.restricted else None,
+    )
+    _require_annotations(conn, filt)
+    clauses, params = store.build_where(filt)
     rows = conn.execute(
-        "SELECT * FROM messages WHERE thread_id = ? "
-        "ORDER BY sent_ts IS NULL, sent_ts, mid",
-        (thread_id,),
+        f"SELECT m.* FROM messages m WHERE {' AND '.join(clauses)} "
+        "ORDER BY m.sent_ts IS NULL, m.sent_ts, m.mid",
+        params,
     ).fetchall()
     if not rows:
         raise HTTPException(404, {
             "code": "thread_not_found", "message": "no such thread", "detail": {},
         })
+    ann = _annotations_conn(request)
     sync, _ = _sync_block(conn)
     return {
         "thread_id": thread_id,
-        "messages": [_summary(conn, r, since=-1).model_dump(by_alias=True) for r in rows],
+        "messages": [_summary(conn, r, since=-1, ann=ann).model_dump(by_alias=True)
+                     for r in rows],
         "sync": sync.model_dump(),
     }
 
@@ -1014,11 +1057,19 @@ def list_events(
     """
     conn = _conn(request)
     types = tuple(t for t in (type or ()) if t in events_mod.TYPES)
-    rows = events_mod.after(conn, since, limit, types=types)
+    visible = tuple(sorted(client.labels)) if client.restricted else None
+    if visible is not None and not store.has_annotations(conn):
+        raise HTTPException(503, {
+            "code": "annotations_unavailable",
+            "message": "cannot determine what this client may see",
+            "detail": {},
+        })
+
+    rows = events_mod.after(conn, since, limit, types=types, visible_labels=visible)
     head = events_mod.max_id(conn)
     sync, warnings = _sync_block(conn)
     return {
-        "events": [publish.payload_of(r) for r in rows],
+        "events": [publish.payload_of(r, client.labels or None) for r in rows],
         # From the rows returned when there are any, and only from the head when there are
         # not -- the same rule the message cursor follows, for the same reason.
         "next_since": rows[-1]["id"] if rows else max(since, head),
@@ -1033,9 +1084,9 @@ def list_subscriptions(
     request: Request,
     client: Annotated[Client, Depends(require_scope(READ))],
 ) -> dict:
-    """Per-subscriber lag and health."""
+    """Per-subscriber lag and health. A restricted client sees only its own row."""
     conn = _conn(request)
-    names = None
+    names = None if not client.restricted else [client.name]
     dispatcher = getattr(request.app.state, "dispatcher", None)
     return {
         "subscriptions": publish.subscription_status(conn, names),

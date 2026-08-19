@@ -125,6 +125,7 @@ def create_app(
 
     app.add_exception_handler(_HTTPException, http_exception_handler)
     app.include_router(v1.router)
+    app.include_router(v1.public_router)
 
     @app.exception_handler(Exception)
     async def _unhandled(request: Request, exc: Exception) -> JSONResponse:

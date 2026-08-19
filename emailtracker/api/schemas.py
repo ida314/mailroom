@@ -97,7 +97,6 @@ class MessageSummary(BaseModel):
     annotations: Optional[list[LabelOut]] = None
 
     parse_error: Optional[str] = None
-
     body_truncated: bool = False
     deleted_at: Optional[str] = None
     deleted_reason: Optional[str] = None

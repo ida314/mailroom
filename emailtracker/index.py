@@ -69,7 +69,6 @@ def scan(conn: sqlite3.Connection, root: Path,
     write lock on the label store for the whole scan, and every label write would queue
     behind a directory walk.
     """
-
     account = (account or config.ACCOUNT_ADDRESS).lower()
     result = ScanResult()
 
@@ -228,7 +227,6 @@ def _upsert_message(conn, parsed: parse_mod.ParsedMessage, mail_file: md.MailFil
         "spf": parsed.spf,
         "dmarc": parsed.dmarc,
         "sent_tz_offset": parsed.sent_tz_offset,
-        "is_own_outbound": 1 if account and parsed.from_addr == account else 0,
         "is_own_outbound": 1 if account and parsed.from_addr == account else 0,
         "sent_at": parsed.sent_at,
         "sent_on": parsed.sent_on,
@@ -586,7 +584,6 @@ def _settle(conn, mid: int, result: ScanResult,
                  "change_kind": "created" if just_created
                  else ("deleted" if state == "deleted" else "updated")},
     )
-
 
     if not just_created and state != "deleted":
         result.updated += 1

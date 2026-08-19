@@ -547,7 +547,6 @@ def _seed_meta(conn: sqlite3.Connection) -> None:
         "annotation_log_seen": "0",
         "annotations_epoch": "",
     }
-
     for key, value in defaults.items():
         conn.execute(
             "INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING",
@@ -750,11 +749,20 @@ class MessageFilter:
     from_domains: tuple[str, ...] = ()
     labels: tuple[str, ...] = ()
     entities: tuple[tuple[str, str], ...] = ()      # (entity_type, value)
+    # The caller's grant, already intersected with anything it asked for. Separate from
+    # `labels` because it is not optional: a restricted caller gets this clause whether or
+    # not it filtered, and it is applied inside the same WHERE as the cursor predicate so
+    # nothing can leak through a count, a has_more, or a gap in the stream.
+    visible_labels: Optional[tuple[str, ...]] = None
     has_attachment: Optional[bool] = None
     after_ts: Optional[int] = None
     before_ts: Optional[int] = None
     undated: str = "include"
     q: str = ""
+
+    @property
+    def restricted(self) -> bool:
+        return self.visible_labels is not None
 
     @property
     def needs_annotations(self) -> bool:
@@ -765,7 +773,7 @@ class MessageFilter:
         are no receipts", which is a claim nobody is in a position to make with the
         database shut.
         """
-        return bool(self.labels or self.entities)
+        return bool(self.labels or self.entities or self.restricted)
 
     @classmethod
     def of(cls, folders: Iterable[str] = (), state: str = "all", **kw) -> "MessageFilter":
@@ -832,6 +840,21 @@ def build_where(f: MessageFilter) -> tuple[list[str], list[object]]:
         )
         params.extend(f.from_domains)
 
+    if f.visible_labels is not None:
+        # A restricted caller sees only messages carrying one of its labels. Note this
+        # matches removed rows too, exactly as `?label=` does: a client that could see a
+        # message must keep being able to see its tombstone, or a deletion would present
+        # to it as "this never existed" and the consumer doc's rule about not deleting
+        # your own row on a tombstone would break for the consumers that most need it.
+        if not f.visible_labels:
+            where.append("0")
+        else:
+            where.append(
+                f"EXISTS (SELECT 1 FROM {ANN}.message_labels vl WHERE vl.message_id = m.id"
+                f"        AND {_in_clause('vl.label', f.visible_labels)})"
+            )
+            params.extend(f.visible_labels)
+
     if f.labels:
         # Removed labels are matched too, and that is the point rather than an oversight.
         # A consumer subscribed to `?label=receipt` has to learn when a message stops being
@@ -884,57 +907,6 @@ def build_where(f: MessageFilter) -> tuple[list[str], list[object]]:
         params.append(f.q)
 
     return where, params
-
-
-SEARCH_ORDERS = {
-    # NULL sent_ts means the Date header was unparseable. Such a message is admitted and
-    # sorted last rather than dropped -- losing mail over a bad header is the failure this
-    # service exists to prevent.
-    "relevance": "m.mid DESC",
-    "sent_desc": "m.sent_ts IS NULL, m.sent_ts DESC",
-    "sent_asc": "m.sent_ts IS NULL, m.sent_ts ASC",
-}
-
-
-def search_page(conn: sqlite3.Connection, filt: MessageFilter, *, order: str,
-                limit: int, offset: int,
-                legacy_since_date: Optional[str] = None,
-                legacy_until_date: Optional[str] = None,
-                ) -> tuple[list[sqlite3.Row], int]:
-    """(rows, total) for the offset-paginated query surface.
-
-    Lives here rather than in the router for the same reason `build_where` does: it was the
-    one place that assembled a WHERE clause inline, and an inline WHERE is a place a clause
-    gets forgotten when a new one is added.
-
-    Offset-paginated on purpose. Search is a different access pattern from the poll, and
-    conflating them would hand out cursor tokens whose ordering does not match the cursor.
-    """
-    clauses, params = build_where(filt)
-
-    # The original since_date/until_date pair, preserved bug-for-bug. They compare against
-    # the `sent_on` TEXT column, so a NULL there -- an unparseable Date header -- fails the
-    # comparison and the message is dropped. `after`/`before` on MessageFilter do not do
-    # that. Changing these would change what an existing caller's query means, which is a
-    # /v2 change, so they keep working exactly as they did.
-    if legacy_since_date:
-        clauses.append("m.sent_on >= ?")
-        params.append(legacy_since_date)
-    if legacy_until_date:
-        clauses.append("m.sent_on <= ?")
-        params.append(legacy_until_date)
-
-    clause = " AND ".join(clauses) if clauses else "1"
-    total = conn.execute(
-        f"SELECT COUNT(*) FROM messages m WHERE {clause}", params
-    ).fetchone()[0]
-    rows = conn.execute(
-        f"SELECT m.* FROM messages m WHERE {clause} "
-        f"ORDER BY {SEARCH_ORDERS[order]} LIMIT ? OFFSET ?",
-        (*params, limit, offset),
-    ).fetchall()
-    return rows, total
-
 
 
 def fold_annotations(conn: sqlite3.Connection, ann_conn: sqlite3.Connection,
@@ -1038,6 +1010,56 @@ def messages_since(
     return rows[:limit], len(rows) > limit, watermark
 
 
+SEARCH_ORDERS = {
+    # NULL sent_ts means the Date header was unparseable. Such a message is admitted and
+    # sorted last rather than dropped -- losing mail over a bad header is the failure this
+    # service exists to prevent.
+    "relevance": "m.mid DESC",
+    "sent_desc": "m.sent_ts IS NULL, m.sent_ts DESC",
+    "sent_asc": "m.sent_ts IS NULL, m.sent_ts ASC",
+}
+
+
+def search_page(conn: sqlite3.Connection, filt: MessageFilter, *, order: str,
+                limit: int, offset: int,
+                legacy_since_date: Optional[str] = None,
+                legacy_until_date: Optional[str] = None,
+                ) -> tuple[list[sqlite3.Row], int]:
+    """(rows, total) for the offset-paginated query surface.
+
+    Lives here rather than in the router for the same reason `build_where` does: it was the
+    one place that assembled a WHERE clause inline, and an inline WHERE is a place a clause
+    gets forgotten when a new one is added.
+
+    Offset-paginated on purpose. Search is a different access pattern from the poll, and
+    conflating them would hand out cursor tokens whose ordering does not match the cursor.
+    """
+    clauses, params = build_where(filt)
+
+    # The original since_date/until_date pair, preserved bug-for-bug. They compare against
+    # the `sent_on` TEXT column, so a NULL there -- an unparseable Date header -- fails the
+    # comparison and the message is dropped. `after`/`before` on MessageFilter do not do
+    # that. Changing these would change what an existing caller's query means, which is a
+    # /v2 change, so they keep working exactly as they did.
+    if legacy_since_date:
+        clauses.append("m.sent_on >= ?")
+        params.append(legacy_since_date)
+    if legacy_until_date:
+        clauses.append("m.sent_on <= ?")
+        params.append(legacy_until_date)
+
+    clause = " AND ".join(clauses) if clauses else "1"
+    total = conn.execute(
+        f"SELECT COUNT(*) FROM messages m WHERE {clause}", params
+    ).fetchone()[0]
+    rows = conn.execute(
+        f"SELECT m.* FROM messages m WHERE {clause} "
+        f"ORDER BY {SEARCH_ORDERS[order]} LIMIT ? OFFSET ?",
+        (*params, limit, offset),
+    ).fetchall()
+    return rows, total
+
+
 def next_cursor_of(rows: list[sqlite3.Row], since: int, watermark: int = 0) -> int:
     """The resume position, taken from the rows actually returned.
 
@@ -1097,7 +1119,29 @@ def overlay_flags(flags: set[str], writes: list[sqlite3.Row]) -> set[str]:
     return out
 
 
-def message_by_id(conn: sqlite3.Connection, public: str) -> Optional[sqlite3.Row]:
+def message_by_id(conn: sqlite3.Connection, public: str, *,
+                  visible: "MessageFilter | None" = None) -> Optional[sqlite3.Row]:
+    """One message, or None -- including None for a message outside the caller's view.
+
+    `visible` has no default at the call sites that matter (see api/deps.py), so the single
+    lookup gate is the same for /messages/{id}, /raw, /attachments, /flags and /move. One
+    place to get right rather than six places to remember.
+    """
+    row = _message_by_id(conn, public)
+    if row is None or visible is None or not visible.restricted:
+        return row
+    if not visible.visible_labels:
+        return None
+    marks = ",".join("?" for _ in visible.visible_labels)
+    hit = conn.execute(
+        f"SELECT 1 FROM {ANN}.message_labels WHERE message_id = ? AND label IN ({marks})"
+        " LIMIT 1",
+        (public, *visible.visible_labels),
+    ).fetchone()
+    return row if hit else None
+
+
+def _message_by_id(conn: sqlite3.Connection, public: str) -> Optional[sqlite3.Row]:
     return conn.execute("SELECT * FROM messages WHERE id = ?", (public,)).fetchone()
 
 

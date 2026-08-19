@@ -30,7 +30,7 @@ READ = "read"
 WRITE = "write"
 # Separate from WRITE on purpose. WRITE means "this reaches the mail server" -- flags and
 # moves go out over IMAP. Labelling touches nothing upstream, so a classifier that may
-# label must not thereby be able to move mail.
+# label must not thereby be able to move mail out of the inbox.
 ANNOTATE = "annotate"
 
 
@@ -38,12 +38,66 @@ ANNOTATE = "annotate"
 class Client:
     name: str
     scopes: frozenset[str]
+    # Which labels this client may see. Empty means unrestricted, so every existing
+    # clients.json keeps working unchanged and there is a test that says so.
+    #
+    # A sibling key rather than an encoded scope like "read:label:receipt". `scopes` are
+    # verbs -- what you may DO. A label restriction is a row filter -- what you may SEE.
+    # Encoding one as the other makes `client.may("read")` false for a restricted client
+    # and turns every existing check into a parse, and a parse in the auth path that can
+    # fail open is the wrong shape in the wrong place.
+    labels: frozenset[str] = frozenset()
     # Where to push events for this client, if it wants them. None means poll-only, which
     # is the default and remains the guaranteed path.
     deliver: Optional["object"] = None
 
     def may(self, scope: str) -> bool:
         return scope in self.scopes
+
+    @property
+    def restricted(self) -> bool:
+        return bool(self.labels)
+
+
+@dataclass(frozen=True)
+class Visibility:
+    """What one caller may see, built once per request and passed into every query.
+
+    Never applied after the fact. A post-filter leaks the existence of what it removed --
+    through `count`, through `has_more`, and through the gaps it leaves in a cursor stream --
+    and existence is precisely what a label restriction is protecting.
+    """
+
+    client_labels: frozenset[str] = frozenset()
+    requested_labels: frozenset[str] = frozenset()
+
+    @property
+    def labels(self) -> frozenset[str]:
+        """The set actually filtered on: the caller's request, narrowed by its grant."""
+        if not self.client_labels:
+            return self.requested_labels
+        if not self.requested_labels:
+            return self.client_labels
+        return self.client_labels & self.requested_labels
+
+    @property
+    def restricted(self) -> bool:
+        return bool(self.client_labels)
+
+    @property
+    def denied(self) -> bool:
+        """The caller asked only for labels it does not hold."""
+        return bool(self.client_labels and self.requested_labels
+                    and not (self.client_labels & self.requested_labels))
+
+    @classmethod
+    def unrestricted(cls) -> "Visibility":
+        return cls()
+
+    @classmethod
+    def of(cls, client: "Client", requested=()) -> "Visibility":
+        return cls(client_labels=client.labels,
+                   requested_labels=frozenset(requested))
 
 
 class AuthError(Exception):
@@ -89,7 +143,7 @@ class Registry:
         return self._clients[matched]
 
 
-def _subscriber(name: str, spec):
+def _subscriber(name: str, spec, labels: frozenset[str]):
     """Validate a `deliver` block at load, or refuse to start.
 
     A bad webhook destination should fail at boot where it is visible, not at the first
@@ -133,7 +187,7 @@ def _subscriber(name: str, spec):
         raise AuthError(f"client {name} has an unknown deliver.from: {start_from!r}")
 
     return publish.Subscriber(name=name, url=url, events=wanted, secret=secret,
-                              start_from=start_from)
+                              labels=labels, start_from=start_from)
 
 
 def subscribers(registry: "Registry") -> list:
@@ -173,8 +227,14 @@ def load(path: Optional[Path]) -> Registry:
         if token in tokens:
             raise AuthError("two clients share a token")
         scopes = frozenset(str(s) for s in entry.get("scopes", [READ]))
-        clients[name] = Client(name=name, scopes=scopes,
-                               deliver=_subscriber(name, entry.get("deliver")))
+        if READ not in scopes:
+            # Every client holds `read`. That is what lets authentication be the router's
+            # default instead of each route's decision -- and "write but not read" is not
+            # something this API can express anyway.
+            raise AuthError(f"client {name} has no {READ!r} scope")
+        labels = frozenset(str(x).strip() for x in entry.get("labels", []) if str(x).strip())
+        deliver = _subscriber(name, entry.get("deliver"), labels)
+        clients[name] = Client(name=name, scopes=scopes, labels=labels, deliver=deliver)
         tokens[token] = name
 
     if not clients:
