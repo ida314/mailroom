@@ -1,0 +1,502 @@
+"""The index: schema, the cursor counter, and the queries that serve it.
+
+`index.db` is **derived state**. The Maildir is the record; this file is a cache with a
+rebuild button (`email-tracker reindex`). Every ordering decision below follows from that:
+the filesystem is written first and the database second, and anything that cannot be
+reconstructed from disk does not live here (tags live in `annotations.db`, which `reindex`
+never touches).
+
+Raw `sqlite3`, no ORM, schema as a SQL string with its reasoning in comments, and
+migrations as `CREATE TABLE IF NOT EXISTS` plus an additive `_ADDED_COLUMNS` list — the
+same shape as `jobtracker/store.py`, so a newer image upgrades the file in place and an
+older one ignores what it does not know.
+"""
+
+from __future__ import annotations
+
+import secrets
+import sqlite3
+import threading
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Iterable, Optional
+
+SCHEMA_VERSION = "1"
+
+# Tombstones are retained indefinitely by default. They are a few hundred bytes each,
+# which is noise at mailbox scale, and with no consumer registry there is no safe way to
+# garbage-collect by "the oldest cursor anyone still holds". `tombstone_floor` exists so
+# that if a retention policy is ever turned on, a consumer older than it gets a 409
+# rather than a silently short answer.
+DEFAULT_TOMBSTONE_FLOOR = 0
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS folders (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    name          TEXT NOT NULL UNIQUE,
+    rel_path      TEXT NOT NULL UNIQUE,
+    first_seen_at TEXT NOT NULL,
+    last_scan_at  TEXT,
+    -- 0 means the last scan of this folder did not complete cleanly. The deletion sweep
+    -- reads this: absence may only be concluded from a scan that finished.
+    last_scan_ok  INTEGER NOT NULL DEFAULT 0,
+    last_scan_id  INTEGER NOT NULL DEFAULT 0,
+    uidvalidity   TEXT NOT NULL DEFAULT '',
+    message_count INTEGER NOT NULL DEFAULT 0,
+    unseen_count  INTEGER NOT NULL DEFAULT 0
+);
+
+-- One row per LOGICAL message. A message that exists in two folders (moved, or Sent plus
+-- a self-Bcc) is one row here and two in message_files. That two-level split is what lets
+-- a UIDVALIDITY reset -- which makes mbsync re-download a folder with entirely new
+-- filenames -- churn the file rows while these survive.
+CREATE TABLE IF NOT EXISTS messages (
+    -- Internal, and the FTS rowid. AUTOINCREMENT so a deleted mid is never reused: FTS5
+    -- external content keyed on a reused rowid returns the wrong message, months later.
+    mid            INTEGER PRIMARY KEY AUTOINCREMENT,
+    -- The PUBLIC id: Message-ID, else synth:<sha256[:16]>. See parse.public_id.
+    id             TEXT NOT NULL UNIQUE,
+    message_id_hdr TEXT NOT NULL DEFAULT '',
+    synthetic      INTEGER NOT NULL DEFAULT 0,
+
+    from_addr      TEXT NOT NULL DEFAULT '',
+    from_name      TEXT NOT NULL DEFAULT '',
+    to_json        TEXT NOT NULL DEFAULT '[]',
+    cc_json        TEXT NOT NULL DEFAULT '[]',
+    reply_to       TEXT NOT NULL DEFAULT '',
+    subject        TEXT NOT NULL DEFAULT '',
+    list_id        TEXT NOT NULL DEFAULT '',
+    is_own_outbound INTEGER NOT NULL DEFAULT 0,
+
+    -- The raw Date header. NOTHING may sort on it: Date headers arrive in a dozen
+    -- timezone spellings and collate wrongly as text. sent_ts is the only sortable one,
+    -- and NULL there means unparseable -- admitted anyway, sorted last, never dropped.
+    sent_at        TEXT NOT NULL DEFAULT '',
+    sent_on        TEXT,
+    sent_ts        INTEGER,
+    -- File mtime, which is IMAP INTERNALDATE when mbsync runs with CopyArrivalDate. That
+    -- also means it is NOT "when we learned about this message", so it can never be a
+    -- change-detection cursor.
+    internal_ts    INTEGER,
+
+    in_reply_to     TEXT NOT NULL DEFAULT '',
+    references_json TEXT NOT NULL DEFAULT '[]',
+    thread_id       TEXT,
+
+    size_bytes      INTEGER NOT NULL DEFAULT 0,
+    has_attachments INTEGER NOT NULL DEFAULT 0,
+    body_text       TEXT NOT NULL DEFAULT '',
+    body_html       TEXT NOT NULL DEFAULT '',
+    body_truncated  INTEGER NOT NULL DEFAULT 0,
+
+    -- Non-NULL means indexed but not understood. The row still exists, still gets a
+    -- cursor, still appears in /v1/messages. Skipping it silently would turn a
+    -- quarantined file into "no new mail".
+    parse_error    TEXT,
+
+    state          TEXT NOT NULL DEFAULT 'present',   -- present | deleted
+    deleted_at     TEXT,
+    deleted_reason TEXT,
+
+    first_indexed_at  TEXT NOT NULL,
+    first_indexed_seq INTEGER NOT NULL,
+    updated_at        TEXT NOT NULL,
+
+    -- THE CURSOR. Allocated from meta.cursor_seq inside the committing transaction.
+    -- UNIQUE is load-bearing: `WHERE cursor_seq > ? ORDER BY cursor_seq LIMIT n` skips
+    -- rows on a tie, silently and only under load.
+    cursor_seq     INTEGER NOT NULL,
+
+    -- Hash over everything a consumer can observe. Equal means the scan writes NOTHING
+    -- and does not bump the cursor. Without it, a 5-minute sync re-delivers the whole
+    -- mailbox 288 times a day.
+    state_hash     TEXT NOT NULL DEFAULT ''
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_cursor ON messages(cursor_seq);
+CREATE INDEX IF NOT EXISTS idx_messages_sent   ON messages(sent_ts DESC);
+CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages(thread_id);
+CREATE INDEX IF NOT EXISTS idx_messages_from   ON messages(from_addr);
+CREATE INDEX IF NOT EXISTS idx_messages_state  ON messages(state);
+
+-- One row per PHYSICAL Maildir file.
+CREATE TABLE IF NOT EXISTS message_files (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    mid       INTEGER NOT NULL REFERENCES messages(mid) ON DELETE CASCADE,
+    folder_id INTEGER NOT NULL REFERENCES folders(id),
+    subdir    TEXT NOT NULL,
+    -- Filename up to ':'. Stable across flag changes, which rewrite only the suffix.
+    uniq      TEXT NOT NULL,
+    filename  TEXT NOT NULL,
+    flags     TEXT NOT NULL DEFAULT '',
+    size_bytes INTEGER NOT NULL DEFAULT 0,
+    mtime_ns   INTEGER NOT NULL DEFAULT 0,
+    inode      INTEGER,
+    content_sha256 TEXT NOT NULL DEFAULT '',
+
+    first_seen_at  TEXT NOT NULL,
+    -- Generation counter for the deletion sweep. A file not touched by a CLEAN scan of
+    -- its folder is a candidate for a tombstone -- after a second consecutive clean scan
+    -- also misses it, never on the first.
+    last_seen_scan INTEGER NOT NULL DEFAULT 0,
+    missing_since_scan INTEGER,
+    deleted_at     TEXT,
+    UNIQUE (folder_id, uniq)
+);
+CREATE INDEX IF NOT EXISTS idx_files_mid   ON message_files(mid);
+CREATE INDEX IF NOT EXISTS idx_files_sweep ON message_files(folder_id, last_seen_scan);
+
+-- Metadata only. The bytes stay in the Maildir file and are served on demand, so nothing
+-- is stored twice and the index stays rebuildable.
+CREATE TABLE IF NOT EXISTS attachments (
+    mid          INTEGER NOT NULL REFERENCES messages(mid) ON DELETE CASCADE,
+    part_path    TEXT NOT NULL,
+    filename     TEXT NOT NULL DEFAULT '',
+    content_type TEXT NOT NULL DEFAULT '',
+    charset      TEXT NOT NULL DEFAULT '',
+    content_id   TEXT NOT NULL DEFAULT '',
+    disposition  TEXT NOT NULL DEFAULT '',
+    size_bytes   INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (mid, part_path)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS sync_runs (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    trigger      TEXT NOT NULL,
+    started_at   TEXT NOT NULL,
+    finished_at  TEXT,
+    mbsync_exit  INTEGER,
+    mbsync_ms    INTEGER,
+    mbsync_error TEXT,
+    scan_id      INTEGER,
+    scan_ok      INTEGER NOT NULL DEFAULT 0,
+    files_seen   INTEGER NOT NULL DEFAULT 0,
+    created      INTEGER NOT NULL DEFAULT 0,
+    updated      INTEGER NOT NULL DEFAULT 0,
+    deleted      INTEGER NOT NULL DEFAULT 0,
+    parse_failures INTEGER NOT NULL DEFAULT 0,
+    read_errors  INTEGER NOT NULL DEFAULT 0,
+    outcome      TEXT NOT NULL DEFAULT 'running'
+);
+CREATE INDEX IF NOT EXISTS idx_sync_runs_started ON sync_runs(started_at DESC);
+
+-- Contentless, with contentless_delete so a row can be replaced when a message changes.
+-- External-content FTS was the other option and is rejected on purpose: its 'delete'
+-- command requires the OLD column values, so an update has to delete before the source
+-- row changes. Getting that order wrong does not raise -- it corrupts the index, and the
+-- symptom months later is a search returning a message whose subject changed long ago.
+-- Contentless costs the built-in snippet(), which the API does not use: snippets are cut
+-- from messages.body_text so their length is ours to choose.
+CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+    subject, from_text, to_text, body,
+    content='',
+    contentless_delete=1,
+    tokenize='unicode61 remove_diacritics 2'
+);
+"""
+
+# Additive only. Same convention as jobtracker/store.py: a newer image upgrades index.db
+# in place, an older one ignores columns it does not know.
+_ADDED_COLUMNS: tuple[tuple[str, str, str], ...] = ()
+
+
+class StoreError(Exception):
+    pass
+
+
+class BadCursor(StoreError):
+    """The token is not a cursor at all. 400."""
+
+
+class CursorEpochMismatch(StoreError):
+    """The index was rebuilt under the consumer's feet. 409, never an empty 200 --
+    an empty 200 here is total data loss that looks exactly like a quiet mailbox."""
+
+
+class CursorTooOld(StoreError):
+    """The consumer is behind the tombstone floor and can no longer be told what it
+    missed. 409, for the same reason."""
+
+
+class CursorAhead(StoreError):
+    """`since` is past anything this index has issued. Happens when index.db is restored
+    from a backup: the counter goes backwards and the consumer's position is now in the
+    future. Loud 409, not silence forever."""
+
+
+@dataclass(frozen=True)
+class Cursor:
+    epoch: str
+    seq: int
+
+    def __str__(self) -> str:
+        return f"{self.epoch}.{self.seq}"
+
+
+def utcnow() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _open(db_path: Path) -> sqlite3.Connection:
+    conn = sqlite3.connect(str(db_path), isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")   # index.db is rebuildable
+    conn.execute("PRAGMA foreign_keys=ON")
+    conn.execute("PRAGMA busy_timeout=5000")
+    return conn
+
+
+def connect(db_path: Path) -> sqlite3.Connection:
+    """Open (creating if needed) and bring the schema up to date.
+
+    This is the WRITER's connection. There is exactly one of them, held by the sync
+    worker, and it is what makes the cursor's ordering guarantee hold: SQLite serializes
+    write transactions, so a sequence number that is visible to a reader has every lower
+    number committed behind it.
+    """
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = _open(db_path)
+    conn.executescript(_SCHEMA)
+    _apply_column_migrations(conn)
+    _seed_meta(conn)
+    return conn
+
+
+_readers = threading.local()
+
+
+def reader(db_path: Path) -> sqlite3.Connection:
+    """A read connection belonging to the calling thread.
+
+    SQLite objects are bound to the thread that created them, and the HTTP layer runs its
+    blocking handlers in a threadpool — so one shared connection is not an option, and
+    `check_same_thread=False` would only move the problem to "two threads using one
+    connection at once". One connection per thread costs a file descriptor and removes the
+    question. WAL means these never block behind the writer.
+    """
+    cache = getattr(_readers, "conns", None)
+    if cache is None:
+        cache = _readers.conns = {}
+    key = str(db_path)
+    conn = cache.get(key)
+    if conn is None:
+        conn = cache[key] = _open(db_path)
+    return conn
+
+
+def _apply_column_migrations(conn: sqlite3.Connection) -> None:
+    for table, column, ddl in _ADDED_COLUMNS:
+        cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
+        if column not in cols:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+
+
+def _seed_meta(conn: sqlite3.Connection) -> None:
+    from . import parse as parse_mod
+
+    defaults = {
+        "schema_version": SCHEMA_VERSION,
+        "index_epoch": secrets.token_hex(4),
+        "cursor_seq": "0",
+        "tombstone_floor": str(DEFAULT_TOMBSTONE_FLOOR),
+        "synth_version": str(parse_mod.SYNTH_VERSION),
+        "scan_id": "0",
+    }
+    for key, value in defaults.items():
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING",
+            (key, value),
+        )
+
+
+def meta_get(conn: sqlite3.Connection, key: str, default: str = "") -> str:
+    row = conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+    return row["value"] if row else default
+
+
+def meta_set(conn: sqlite3.Connection, key: str, value: str) -> None:
+    conn.execute(
+        "INSERT INTO meta (key, value) VALUES (?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (key, str(value)),
+    )
+
+
+def epoch(conn: sqlite3.Connection) -> str:
+    return meta_get(conn, "index_epoch")
+
+
+def new_epoch(conn: sqlite3.Connection) -> str:
+    """Re-mint the epoch. Called by any rebuild that reassigns cursor numbers.
+
+    This is the single most important line in the cursor design. Without it, a rebuilt
+    index restarts the counter near zero, and a consumer holding an old position polls
+    forever receiving `200 []` -- silent, total, and indistinguishable from a mailbox
+    where nothing happened.
+    """
+    value = secrets.token_hex(4)
+    meta_set(conn, "index_epoch", value)
+    return value
+
+
+def next_seq(conn: sqlite3.Connection) -> int:
+    """Allocate the next cursor number.
+
+    MUST be called inside the same transaction as the row write it labels. SQLite
+    serializes write transactions globally, so if seq N is visible to a reader then every
+    value below it is committed too -- which is what makes a separate watermark table
+    unnecessary here. (The identical design on PostgreSQL would be broken: its sequences
+    are explicitly non-transactional and gap-producing.)
+    """
+    value = int(meta_get(conn, "cursor_seq", "0")) + 1
+    meta_set(conn, "cursor_seq", str(value))
+    return value
+
+
+def max_seq(conn: sqlite3.Connection) -> int:
+    return int(meta_get(conn, "cursor_seq", "0"))
+
+
+def next_scan_id(conn: sqlite3.Connection) -> int:
+    value = int(meta_get(conn, "scan_id", "0")) + 1
+    meta_set(conn, "scan_id", str(value))
+    return value
+
+
+def format_cursor(conn: sqlite3.Connection, seq: int) -> str:
+    return f"{epoch(conn)}.{seq}"
+
+
+def parse_cursor(conn: sqlite3.Connection, token: Optional[str]) -> int:
+    """An opaque token back to a sequence number, or a specific 409.
+
+    Consumers never construct these; they echo back `next_cursor`. Every way of falling
+    behind gets its own loud error, because the alternative -- returning an empty page --
+    is the one failure this service must never produce.
+    """
+    if token in (None, ""):
+        return 0
+    current = epoch(conn)
+    token_epoch, sep, raw_seq = str(token).partition(".")
+    if not sep or not raw_seq.isdigit():
+        raise BadCursor(f"not a cursor: {token!r}")
+    if token_epoch != current:
+        raise CursorEpochMismatch(token_epoch)
+    seq = int(raw_seq)
+    if seq < int(meta_get(conn, "tombstone_floor", "0")):
+        raise CursorTooOld(str(seq))
+    if seq > max_seq(conn):
+        raise CursorAhead(str(seq))
+    return seq
+
+
+def messages_since(
+    conn: sqlite3.Connection,
+    since: int,
+    limit: int,
+    folders: Iterable[str] = (),
+    state: str = "all",
+) -> tuple[list[sqlite3.Row], bool]:
+    """(rows, has_more). Ordered by cursor, always.
+
+    There is deliberately no `order=` parameter on the poll endpoint this serves. A cursor
+    stream sorted by anything other than the cursor silently skips messages, because the
+    sort key and the resume key would disagree.
+
+    `limit + 1` rows are fetched so that `has_more` is a fact rather than an inference
+    from "the page came back full".
+    """
+    where = ["m.cursor_seq > ?"]
+    params: list[object] = [since]
+
+    folders = tuple(folders)
+    if folders:
+        # A message that MOVED OUT of a filtered folder must still reach a consumer
+        # filtering on it, or that consumer never learns it left. The join is on the
+        # message's files, and a tombstoned file still carries its folder.
+        marks = ",".join("?" for _ in folders)
+        where.append(
+            f"EXISTS (SELECT 1 FROM message_files f JOIN folders fo ON fo.id = f.folder_id"
+            f"        WHERE f.mid = m.mid AND fo.name IN ({marks}))"
+        )
+        params.extend(folders)
+
+    if state in ("present", "deleted"):
+        where.append("m.state = ?")
+        params.append(state)
+
+    params.append(limit + 1)
+    rows = conn.execute(
+        f"SELECT m.* FROM messages m WHERE {' AND '.join(where)} "
+        f"ORDER BY m.cursor_seq LIMIT ?",
+        params,
+    ).fetchall()
+    return rows[:limit], len(rows) > limit
+
+
+def next_cursor_of(rows: list[sqlite3.Row], since: int) -> int:
+    """The resume position, taken from the rows actually returned.
+
+    Never `MAX(cursor_seq)` of the table: that skips everything between the end of this
+    page and the table maximum, permanently and silently. An empty page returns the
+    request's own `since` unchanged.
+    """
+    return rows[-1]["cursor_seq"] if rows else since
+
+
+def message_by_id(conn: sqlite3.Connection, public: str) -> Optional[sqlite3.Row]:
+    return conn.execute("SELECT * FROM messages WHERE id = ?", (public,)).fetchone()
+
+
+def files_of(conn: sqlite3.Connection, mid: int) -> list[sqlite3.Row]:
+    return conn.execute(
+        "SELECT f.*, fo.name AS folder, fo.rel_path AS folder_path "
+        "FROM message_files f JOIN folders fo ON fo.id = f.folder_id "
+        "WHERE f.mid = ? ORDER BY fo.name",
+        (mid,),
+    ).fetchall()
+
+
+def attachments_of(conn: sqlite3.Connection, mid: int) -> list[sqlite3.Row]:
+    return conn.execute(
+        "SELECT * FROM attachments WHERE mid = ? ORDER BY part_path", (mid,)
+    ).fetchall()
+
+
+def folder_rows(conn: sqlite3.Connection) -> list[sqlite3.Row]:
+    return conn.execute("SELECT * FROM folders ORDER BY name").fetchall()
+
+
+def last_sync_run(conn: sqlite3.Connection) -> Optional[sqlite3.Row]:
+    return conn.execute(
+        "SELECT * FROM sync_runs ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+
+
+def last_successful_sync(conn: sqlite3.Connection) -> Optional[sqlite3.Row]:
+    return conn.execute(
+        "SELECT * FROM sync_runs WHERE outcome = 'ok' ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+
+
+def consecutive_failures(conn: sqlite3.Connection) -> int:
+    """How many runs since the last success.
+
+    `last_success_at` alone cannot express "this has never worked" -- it is NULL both for
+    a cold start and for a service that has been failing for a week. The streak counter
+    is what distinguishes them.
+    """
+    count = 0
+    for row in conn.execute(
+        "SELECT outcome FROM sync_runs ORDER BY id DESC LIMIT 200"
+    ):
+        if row["outcome"] == "ok":
+            break
+        count += 1
+    return count
