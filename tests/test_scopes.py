@@ -14,8 +14,8 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from emailtracker import annotate, auth, index, store
-from emailtracker.api.app import create_app
+from mailroom import annotate, auth, index, store
+from mailroom.api.app import create_app
 from tests.conftest import SIMPLE, deliver
 
 ALL_TOKEN = "a" * 40
@@ -245,7 +245,7 @@ def test_every_v1_route_requires_a_credential(app):
 def test_the_public_router_is_empty(app):
     """The opt-out list is auditable in one place. A route that must be public has to be
     declared there deliberately, not by omitting an annotation."""
-    from emailtracker.api import v1
+    from mailroom.api import v1
     assert v1.public_router.routes == []
 
 

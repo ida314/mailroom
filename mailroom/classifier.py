@@ -8,7 +8,7 @@ that is threads all the way down would be the more interesting choice and the wr
 is a sync `def`. Two shapes were rejected before this one:
 
 - An asyncio task on the app's event loop, which is what spend-tracker does. It has no
-  equivalent for `email-tracker classify` on the command line, where there is no loop at
+  equivalent for `mailroom classify` on the command line, where there is no loop at
   all, and its SQLite writes would run on the loop that is serving HTTP.
 - Handing results back to the sync thread's writer. That reads like the conservative option
   and is not: `Syncer.conn` is `threading.local`, so any other thread touching it already

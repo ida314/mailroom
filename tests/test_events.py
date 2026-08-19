@@ -16,8 +16,8 @@ from pathlib import Path
 
 import pytest
 
-from emailtracker import annotate, events, index, publish, store
-from emailtracker.publish import Dispatcher, Subscriber, WebhookPublisher
+from mailroom import annotate, events, index, publish, store
+from mailroom.publish import Dispatcher, Subscriber, WebhookPublisher
 from tests.conftest import SIMPLE, deliver
 
 SECRET = b"s" * 40
@@ -184,14 +184,14 @@ def test_the_signature_verifies_and_a_tampered_body_does_not(db, tmp_path, recei
     d.run_once()
 
     headers, body = receiver.received[0]
-    timestamp = headers["X-EmailTracker-Timestamp"]
+    timestamp = headers["X-Mailroom-Timestamp"]
     raw = json.dumps(body, sort_keys=True).encode()
     expected = "v1=" + hmac.new(SECRET, f"{timestamp}.".encode() + raw, sha256).hexdigest()
-    assert headers["X-EmailTracker-Signature"] == expected
+    assert headers["X-Mailroom-Signature"] == expected
 
     tampered = "v1=" + hmac.new(SECRET, f"{timestamp}.".encode() + raw + b"x",
                                 sha256).hexdigest()
-    assert not hmac.compare_digest(headers["X-EmailTracker-Signature"], tampered)
+    assert not hmac.compare_digest(headers["X-Mailroom-Signature"], tampered)
 
 
 def test_a_subscriber_that_is_down_loses_nothing_and_drains_in_order_when_it_returns(

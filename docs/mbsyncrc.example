@@ -1,4 +1,4 @@
-# mbsync configuration for email-tracker.
+# mbsync configuration for mailroom.
 #
 # PULL ONLY. Writes (seen, tags, archive, move) go straight to IMAP from imapwrite.py,
 # never through this file. That is what makes every destructive setting below unreachable.
@@ -67,5 +67,5 @@ CopyArrivalDate yes
 #
 # The chain that arms the first three is four links long and every link is a default:
 # a typo'd path, Python's mailbox.Maildir(create=True) manufacturing an empty store,
-# mbsync seeing zero mailboxes, and Remove propagating that absence upward. email-tracker
+# mbsync seeing zero mailboxes, and Remove propagating that absence upward. mailroom
 # never constructs mailbox.Maildir at all, and there is a test for it.

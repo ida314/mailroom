@@ -33,7 +33,7 @@ from . import annotate, config, index, maildirfs as md, store
 # much that a wall of protocol chatter lands in the database.
 STDERR_TAIL = 4000
 
-log = logging.getLogger("emailtracker.sync")
+log = logging.getLogger("mailroom.sync")
 
 _USERINFO = re.compile(r"(?i)\b(imaps?|smtps?)://[^:\s]+:[^@\s]+@")
 _PASSWORD_WORD = re.compile(r"(?i)(pass(word)?\s*[:=]\s*)\S+")
@@ -203,7 +203,7 @@ class Syncer:
             if not on_disk:
                 return (
                     f"{indexed} message(s) indexed but the Maildir is empty; refusing to "
-                    f"sync or scan. Check the mount, then run `email-tracker doctor`."
+                    f"sync or scan. Check the mount, then run `mailroom doctor`."
                 )
         return ""
 

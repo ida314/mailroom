@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from emailtracker import store
+from mailroom import store
 
 
 @pytest.fixture

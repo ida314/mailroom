@@ -3,7 +3,7 @@ fully understand, and the identity it mints is stable across the things that mov
 
 from __future__ import annotations
 
-from emailtracker import parse as p
+from mailroom import parse as p
 from tests.conftest import MULTIPART, NOT_MAIL, NO_MESSAGE_ID, SIMPLE
 
 

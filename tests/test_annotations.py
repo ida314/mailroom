@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from emailtracker import annotate, index, store
+from mailroom import annotate, index, store
 from tests.conftest import SIMPLE, deliver, snapshot
 
 

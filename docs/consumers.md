@@ -1,9 +1,9 @@
-# Reading mail from email-tracker
+# Reading mail from mailroom
 
 For services that want mail and should not hold an IMAP credential. Written against
 `job-tracker` as the first consumer, but nothing here is specific to it.
 
-**No code in this document belongs in email-tracker.** It goes in the consumer.
+**No code in this document belongs in mailroom.** It goes in the consumer.
 
 ## The shape
 
@@ -25,7 +25,7 @@ That is the whole protocol.
 
 **1. Advance your cursor only after you have durably processed the batch.**
 This is the mistake everyone makes. If you save the cursor first and then crash, those
-messages are gone as far as you are concerned — email-tracker considers them delivered.
+messages are gone as far as you are concerned — mailroom considers them delivered.
 
 **2. Be idempotent, keyed on `id`.** Delivery is at-least-once. You will occasionally see
 a message twice: after a retry, after any change to it, after an epoch reset. job-tracker
@@ -77,7 +77,7 @@ What `jobtracker/mail.Message` needs, and where it now comes from:
 | `urls` | regex the body as before; the API does not extract them |
 
 The narrowing (`build_index`, `narrow`) does not move. It matches against rows in
-`applications`, which email-tracker cannot see and should not — that is the property
+`applications`, which mailroom cannot see and should not — that is the property
 `docs/mail.md` calls load-bearing: *a message can never be a candidate for a company you
 never applied to*. Keep it where the data is.
 
@@ -131,7 +131,7 @@ while True:
 
 ## Things that will surprise you
 
-- **Cursor order has nothing to do with `Date`.** It is the order email-tracker *learned*
+- **Cursor order has nothing to do with `Date`.** It is the order mailroom *learned*
   things. A 2019 message that mbsync backfills today arrives at today's position. Never
   filter or sort a cursor stream by date.
 - **You see current state, not history.** A message that changed three times appears once,
@@ -250,9 +250,9 @@ To be pushed instead, add a `deliver` block to your entry in `clients.json`:
 Each event is one POST. Verify it:
 
 ```python
-ts = request.headers["X-EmailTracker-Timestamp"]
+ts = request.headers["X-Mailroom-Timestamp"]
 expected = "v1=" + hmac.new(secret, f"{ts}.".encode() + raw_body, hashlib.sha256).hexdigest()
-if not hmac.compare_digest(request.headers["X-EmailTracker-Signature"], expected):
+if not hmac.compare_digest(request.headers["X-Mailroom-Signature"], expected):
     return 401
 if abs(time.time() - int(ts)) > 300:
     return 401                      # the timestamp is inside the signature for this reason

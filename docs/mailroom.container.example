@@ -1,14 +1,14 @@
-# Quadlet unit. Copy to ~/.config/containers/systemd/email-tracker.container and
+# Quadlet unit. Copy to ~/.config/containers/systemd/mailroom.container and
 # `systemctl --user daemon-reload`.
 #
 # Unlike a batch job, this is a long-lived service, so podman auto-update's
 # healthcheck-based rollback actually works here. Wire HealthCmd and let it.
 
 [Unit]
-Description=email-tracker — the one service on this box that holds IMAP credentials
+Description=mailroom — the one service on this box that holds IMAP credentials
 
 [Container]
-Image=ghcr.io/ida314/email-tracker:latest
+Image=ghcr.io/ida314/mailroom:latest
 AutoUpdate=registry
 
 # Loopback only. Reachable over the tailnet via `tailscale serve`, not the LAN. This is
@@ -16,22 +16,22 @@ AutoUpdate=registry
 # you own, so the bearer token is the second layer, not the only one.
 PublishPort=127.0.0.1:8088:8088
 
-Volume=%h/email-tracker/mail:/mail:Z
-Volume=%h/email-tracker/data:/data:Z
-Volume=%h/.config/email-tracker/mbsyncrc:/etc/email-tracker/mbsyncrc:Z,ro
-Volume=%h/.config/email-tracker/imap-password:/run/secrets/imap-password:Z,ro
-Volume=%h/.config/email-tracker/clients.json:/run/secrets/clients.json:Z,ro
+Volume=%h/mailroom/mail:/mail:Z
+Volume=%h/mailroom/data:/data:Z
+Volume=%h/.config/mailroom/mbsyncrc:/etc/mailroom/mbsyncrc:Z,ro
+Volume=%h/.config/mailroom/imap-password:/run/secrets/imap-password:Z,ro
+Volume=%h/.config/mailroom/clients.json:/run/secrets/clients.json:Z,ro
 
 # Pinned, not random per start: a container's nodename changes on every restart, which
 # would mint a new metrics series each time.
-Environment=EMAILTRACKER_INSTANCE_ID=%H
+Environment=MAILROOM_INSTANCE_ID=%H
 # Required. sent_on is a normalized local day, and a UTC container at 21:00 local stamps
 # tomorrow onto it.
 Environment=TZ=America/New_York
-Environment=EMAILTRACKER_SYNC_INTERVAL=300
-Environment=EMAILTRACKER_ACCOUNT=you@example.com
-Environment=EMAILTRACKER_IMAP_HOST=mail.example.com
-Environment=EMAILTRACKER_IMAP_USER=you@example.com
+Environment=MAILROOM_SYNC_INTERVAL=300
+Environment=MAILROOM_ACCOUNT=you@example.com
+Environment=MAILROOM_IMAP_HOST=mail.example.com
+Environment=MAILROOM_IMAP_USER=you@example.com
 
 HealthCmd=/usr/bin/curl -fsS http://127.0.0.1:8088/healthz
 HealthInterval=30s

@@ -31,7 +31,7 @@ def _maildir(args) -> Optional[Path]:
 def _require_maildir(args) -> Optional[Path]:
     path = _maildir(args)
     if path is None:
-        print("no maildir configured; set EMAILTRACKER_MAILDIR or pass --maildir",
+        print("no maildir configured; set MAILROOM_MAILDIR or pass --maildir",
               file=sys.stderr)
         return None
     if not md.is_maildir(path):
@@ -60,7 +60,7 @@ def cmd_index(args) -> int:
               file=sys.stderr)
     for folder in result.sweep_halted:
         print(f"  bulk disappearance in {folder}; refusing to tombstone. "
-              f"Investigate, then run `email-tracker doctor`.", file=sys.stderr)
+              f"Investigate, then run `mailroom doctor`.", file=sys.stderr)
 
     if result.folders_failed:
         return EXIT_CANNOT_RUN
@@ -205,7 +205,7 @@ def cmd_doctor(args) -> int:
         print(f"  {len(missing)} indexed file(s) no longer on disk", file=sys.stderr)
     if unindexed:
         print(f"  {len(unindexed)} file(s) on disk not in the index; run "
-              f"`email-tracker index`", file=sys.stderr)
+              f"`mailroom index`", file=sys.stderr)
 
     state = health.sync_state(conn)
     print(f"sync: {state.state}"
@@ -251,7 +251,7 @@ def cmd_serve(args) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="email-tracker", description=__doc__)
+    parser = argparse.ArgumentParser(prog="mailroom", description=__doc__)
     parser.add_argument("--version", action="version", version=__version__)
     parser.add_argument("--db", help="index.db path")
     parser.add_argument("--maildir", help="Maildir root")

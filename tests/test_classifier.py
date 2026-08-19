@@ -12,8 +12,8 @@ from pathlib import Path
 
 import pytest
 
-from emailtracker import annotate, classifier, index, store
-from emailtracker.classifier import Classifier, ModelVerdict
+from mailroom import annotate, classifier, index, store
+from mailroom.classifier import Classifier, ModelVerdict
 from tests.conftest import SIMPLE, deliver
 
 

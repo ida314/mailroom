@@ -11,8 +11,8 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from emailtracker import health, store, sync as sync_mod
-from emailtracker.api.app import create_app
+from mailroom import health, store, sync as sync_mod
+from mailroom.api.app import create_app
 from tests.conftest import SIMPLE, deliver
 
 TOKEN = "t" * 40

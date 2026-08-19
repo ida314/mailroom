@@ -9,8 +9,8 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from emailtracker import imapwrite, index, store
-from emailtracker.api.app import create_app
+from mailroom import imapwrite, index, store
+from mailroom.api.app import create_app
 from tests.conftest import SIMPLE, deliver
 
 TOKEN = "r" * 40

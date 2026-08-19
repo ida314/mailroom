@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from emailtracker import maildirfs as md
+from mailroom import maildirfs as md
 from tests.conftest import SIMPLE, deliver, snapshot
 
 

@@ -1,4 +1,4 @@
-# email-tracker
+# mailroom
 
 The one service on this box that holds IMAP credentials. It keeps a durable local copy of
 the mailbox, indexes it, and serves it over HTTP so that every other service reads mail
@@ -53,15 +53,15 @@ errors instead of silent divergence, and this service is a **pure reader of the 
 ## Commands
 
 ```bash
-export EMAILTRACKER_MAILDIR=/srv/mail/hover
-export EMAILTRACKER_DB=/var/lib/email-tracker/index.db
-export EMAILTRACKER_ACCOUNT=you@example.com
+export MAILROOM_MAILDIR=/srv/mail/hover
+export MAILROOM_DB=/var/lib/mailroom/index.db
+export MAILROOM_ACCOUNT=you@example.com
 
-email-tracker index      # scan into the index. No server, no mbsync.
-email-tracker sync       # run mbsync once, then scan. What the daemon does on its timer.
-email-tracker doctor     # read-only: does the index match the disk?
-email-tracker reindex --yes   # discard and rebuild. Resets every consumer's cursor.
-email-tracker serve --clients /run/secrets/clients.json
+mailroom index      # scan into the index. No server, no mbsync.
+mailroom sync       # run mbsync once, then scan. What the daemon does on its timer.
+mailroom doctor     # read-only: does the index match the disk?
+mailroom reindex --yes   # discard and rebuild. Resets every consumer's cursor.
+mailroom serve --clients /run/secrets/clients.json
 ```
 
 Exit codes mean something: **0** ran and the answer is trustworthy (zero new messages is a

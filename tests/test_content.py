@@ -8,8 +8,8 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from emailtracker import index, store
-from emailtracker.api.app import create_app
+from mailroom import index, store
+from mailroom.api.app import create_app
 from tests.conftest import MULTIPART, NO_MESSAGE_ID, SIMPLE, deliver
 
 TOKEN = "t" * 40

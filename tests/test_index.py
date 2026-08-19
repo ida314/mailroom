@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from emailtracker import index, store
+from mailroom import index, store
 from tests.conftest import MULTIPART, NOT_MAIL, NO_MESSAGE_ID, SIMPLE, deliver, snapshot
 
 

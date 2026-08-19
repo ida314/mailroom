@@ -1,7 +1,7 @@
 """The index: schema, the cursor counter, and the queries that serve it.
 
 `index.db` is **derived state**. The Maildir is the record; this file is a cache with a
-rebuild button (`email-tracker reindex`). Every ordering decision below follows from that:
+rebuild button (`mailroom reindex`). Every ordering decision below follows from that:
 the filesystem is written first and the database second, and anything that cannot be
 reconstructed from disk does not live here (tags live in `annotations.db`, which `reindex`
 never touches).

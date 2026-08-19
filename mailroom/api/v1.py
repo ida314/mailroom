@@ -674,7 +674,7 @@ def set_flags(
     """Set or clear IMAP flags.
 
     The change is issued to the mail server, not written into the Maildir — see
-    emailtracker/imapwrite.py for why a Maildir write silently diverges. So this either
+    mailroom/imapwrite.py for why a Maildir write silently diverges. So this either
     returns an error or actually happened; there is no "queued and hopefully applied".
 
     What it is NOT yet is *locally* visible: only mbsync brings changes back down. Until

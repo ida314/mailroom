@@ -6,8 +6,8 @@ fact — so every test here is about a claim this service would make and should 
 
 from __future__ import annotations
 
-from emailtracker import classify
-from emailtracker.classify import Facts
+from mailroom import classify
+from mailroom.classify import Facts
 
 
 def _labels(facts: Facts) -> set[str]:

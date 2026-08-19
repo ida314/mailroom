@@ -171,10 +171,10 @@ class WebhookPublisher:
                     sub.url, content=body,
                     headers={
                         "Content-Type": "application/json",
-                        "X-EmailTracker-Event": row["type"],
-                        "X-EmailTracker-Event-Id": row["event_id"],
-                        "X-EmailTracker-Timestamp": str(timestamp),
-                        "X-EmailTracker-Signature": sign(sub.secret, timestamp, body),
+                        "X-Mailroom-Event": row["type"],
+                        "X-Mailroom-Event-Id": row["event_id"],
+                        "X-Mailroom-Timestamp": str(timestamp),
+                        "X-Mailroom-Signature": sign(sub.secret, timestamp, body),
                     },
                 )
             except Exception as exc:  # noqa: BLE001 -- every transport error is transient

@@ -1,7 +1,7 @@
 """Labels, entities and where they came from — the one thing here that is not derived.
 
 `index.db` is a cache with a rebuild button. Everything in it can be reconstructed by
-walking the Maildir again, which is what makes `email-tracker reindex` a safe thing to
+walking the Maildir again, which is what makes `mailroom reindex` a safe thing to
 type. A label decided by a model on a GPU cannot be reconstructed from anything on disk,
 so putting it there would quietly make that sentence false, and the cost of finding out
 would be a `reindex` that destroyed months of classification.

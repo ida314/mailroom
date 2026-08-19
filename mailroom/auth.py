@@ -198,7 +198,7 @@ def load(path: Optional[Path]) -> Registry:
     """Read the client file. Refuses a file anyone but its owner can read."""
     if path is None:
         raise AuthError(
-            "no client file configured; set EMAILTRACKER_CLIENTS_FILE"
+            "no client file configured; set MAILROOM_CLIENTS_FILE"
         )
     if not path.exists():
         raise AuthError(f"client file not found: {path}")

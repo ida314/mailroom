@@ -54,7 +54,7 @@ def create_app(
 
     app = FastAPI(
         lifespan=lifespan,
-        title="email-tracker",
+        title="mailroom",
         version=__version__,
         description="The one service on this box that holds IMAP credentials.",
         docs_url=None,       # no UI
