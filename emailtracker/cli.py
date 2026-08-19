@@ -86,7 +86,8 @@ def cmd_reindex(args) -> int:
         return EXIT_CANNOT_RUN
 
     conn.execute("BEGIN IMMEDIATE")
-    for table in ("attachments", "message_files", "messages_fts", "messages", "folders"):
+    for table in ("attachments", "message_addresses", "message_files", "messages_fts",
+                  "messages", "folders"):
         conn.execute(f"DELETE FROM {table}")
     store.meta_set(conn, "cursor_seq", "0")
     store.meta_set(conn, "scan_id", "0")

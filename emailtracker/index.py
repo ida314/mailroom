@@ -238,6 +238,7 @@ def _upsert_message(conn, parsed: parse_mod.ParsedMessage, mail_file: md.MailFil
                      (*values.values(), mid))
 
     _replace_attachments(conn, mid, parsed.attachments)
+    _replace_addresses(conn, mid, parsed)
     return mid
 
 
@@ -269,6 +270,42 @@ def _upsert_unparseable(conn, mail_file: md.MailFile, raw: bytes,
     )
     result.created += 1
     return conn.execute("SELECT mid FROM messages WHERE id = ?", (public,)).fetchone()[0]
+
+
+def _replace_addresses(conn, mid: int, parsed: parse_mod.ParsedMessage) -> None:
+    """Split every address on the message into its own indexable row.
+
+    Derived, and rebuilt wholesale rather than diffed: the addresses on a message do not
+    change without the message changing, and a DELETE plus re-INSERT cannot drift the way
+    an incremental update can.
+
+    The domain is stored beside the address because the useful question is `?domain=`, and
+    answering it against to_json/cc_json means a LIKE that cannot be anchored at the end --
+    the JSON continues past the address. `to_json LIKE '%@amazon.com%'` therefore also
+    matches `buyer@amazon.com.evil.tld`. An exact match on a split-out column cannot.
+    """
+    conn.execute("DELETE FROM message_addresses WHERE mid = ?", (mid,))
+    rows: list[tuple[int, str, str, str]] = []
+    seen: set[tuple[str, str]] = set()
+
+    def add(role: str, addr: str) -> None:
+        addr = (addr or "").strip().lower()
+        if not addr or (role, addr) in seen:
+            return
+        seen.add((role, addr))
+        # rpartition, not split: a quoted local part may legally contain '@'.
+        rows.append((mid, role, addr, addr.rpartition("@")[2]))
+
+    add("from", parsed.from_addr)
+    add("reply_to", parsed.reply_to)
+    for _name, addr in parsed.to:
+        add("to", addr)
+    for _name, addr in parsed.cc:
+        add("cc", addr)
+
+    conn.executemany(
+        "INSERT INTO message_addresses (mid, role, addr, domain) VALUES (?,?,?,?)", rows
+    )
 
 
 def _replace_attachments(conn, mid: int, attachments) -> None:

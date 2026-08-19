@@ -23,7 +23,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable, Iterator, Optional
 
-SCHEMA_VERSION = "1"
+SCHEMA_VERSION = "2"
 
 # Tombstones are retained indefinitely by default. They are a few hundred bytes each,
 # which is noise at mailbox scale, and with no consumer registry there is no safe way to
@@ -165,6 +165,24 @@ CREATE TABLE IF NOT EXISTS attachments (
     size_bytes   INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (mid, part_path)
 ) WITHOUT ROWID;
+
+-- Sender and recipient addresses, split out so a query can filter on one exactly.
+--
+-- Derived from to_json/cc_json and rebuilt on every upsert, because those columns hold a
+-- JSON array that no index can reach into. Matching a recipient there means a LIKE that
+-- cannot be anchored at the end -- the JSON continues past the address -- so
+-- `to_json LIKE '%@amazon.com%'` also matches `buyer@amazon.com.evil.tld`. That is a
+-- filter which returns plausible, non-empty, wrong answers: the worst kind. An exact
+-- match on a split-out column cannot do it.
+CREATE TABLE IF NOT EXISTS message_addresses (
+    mid    INTEGER NOT NULL REFERENCES messages(mid) ON DELETE CASCADE,
+    role   TEXT NOT NULL,          -- from | to | cc | bcc | reply_to
+    addr   TEXT NOT NULL,          -- already lowercased by parse.py
+    domain TEXT NOT NULL,          -- everything after the last '@'; '' is not inserted
+    PRIMARY KEY (mid, role, addr)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_addr_addr   ON message_addresses(addr, mid);
+CREATE INDEX IF NOT EXISTS idx_addr_domain ON message_addresses(domain, mid);
 
 -- A write that has been accepted by the mail server but is not yet visible in the local
 -- Maildir, because only mbsync brings changes back down. Until the next sync confirms it,
@@ -479,12 +497,209 @@ def parse_cursor(conn: sqlite3.Connection, token: Optional[str]) -> int:
     return seq
 
 
+# -- filters -----------------------------------------------------------------------------
+
+# What counts as an attachment for the `has_attachment` filter, in one place so the filter
+# and anything else that asks cannot drift apart.
+#
+# Deliberately NARROWER than the `has_attachments` column. parse._attachments returns every
+# leaf part that is not the chosen body, which includes the inline tracking pixel in every
+# HTML newsletter -- so the column is true for most marketing mail and a filter built on it
+# would select nearly everything. Changing what the column MEANS would be a /v2 change, so
+# the column keeps its value and the filter uses this instead.
+#
+# The second half of the disjunction matters: plenty of senders attach a PDF with only a
+# `name=` parameter and no Content-Disposition at all. Requiring `disposition='attachment'`
+# alone would miss exactly the receipts this filter exists to find.
+_ATTACHMENT_PREDICATE = (
+    "EXISTS (SELECT 1 FROM attachments a WHERE a.mid = m.mid AND ("
+    "a.disposition = 'attachment' OR (a.filename <> '' AND a.content_id = '')))"
+)
+
+UNDATED_MODES = ("include", "exclude", "only")
+
+
+@dataclass(frozen=True)
+class MessageFilter:
+    """A composable predicate over messages, shared by the poll and by search.
+
+    One vocabulary defined once. Before this, `messages_since` and the search handler each
+    built their own WHERE list and each had its own copy of the folder EXISTS clause -- and
+    two copies of a filter is how the two endpoints come to disagree about what `folder=`
+    means.
+
+    Repeated values of ONE filter are OR; different filters are AND. `folder=A&folder=B`
+    already meant OR, and having `label=A&label=B` mean AND instead would be a trap that
+    produces plausible, non-empty, wrong answers rather than an error.
+    """
+
+    folders: tuple[str, ...] = ()
+    state: str = "all"
+    thread_ids: tuple[str, ...] = ()
+    from_addrs: tuple[str, ...] = ()
+    to_addrs: tuple[str, ...] = ()
+    domains: tuple[str, ...] = ()
+    from_domains: tuple[str, ...] = ()
+    has_attachment: Optional[bool] = None
+    after_ts: Optional[int] = None
+    before_ts: Optional[int] = None
+    undated: str = "include"
+    q: str = ""
+
+    @classmethod
+    def of(cls, folders: Iterable[str] = (), state: str = "all", **kw) -> "MessageFilter":
+        return cls(folders=tuple(folders), state=state, **kw)
+
+
+def _in_clause(column: str, values: tuple[str, ...]) -> str:
+    return f"{column} IN ({','.join('?' for _ in values)})"
+
+
+def build_where(f: MessageFilter) -> tuple[list[str], list[object]]:
+    """(clauses, params) for one filter. Every clause is an AND against alias `m`.
+
+    Adding a filter is one entry here rather than one entry per endpoint.
+    """
+    where: list[str] = []
+    params: list[object] = []
+
+    if f.folders:
+        # A message that MOVED OUT of a filtered folder must still reach a consumer
+        # filtering on it, or that consumer never learns it left. The join is on the
+        # message's files, and a tombstoned file still carries its folder.
+        where.append(
+            "EXISTS (SELECT 1 FROM message_files fl JOIN folders fo ON fo.id = fl.folder_id"
+            f"        WHERE fl.mid = m.mid AND {_in_clause('fo.name', f.folders)})"
+        )
+        params.extend(f.folders)
+
+    if f.state in ("present", "deleted"):
+        where.append("m.state = ?")
+        params.append(f.state)
+
+    if f.thread_ids:
+        where.append(_in_clause("m.thread_id", f.thread_ids))
+        params.extend(f.thread_ids)
+
+    if f.from_addrs:
+        where.append(_in_clause("m.from_addr", f.from_addrs))
+        params.extend(f.from_addrs)
+
+    if f.to_addrs:
+        # Recipients only -- `to=` asks who it was addressed to, and matching the sender
+        # too would make `?to=me` return everything I ever sent.
+        where.append(
+            "EXISTS (SELECT 1 FROM message_addresses ma WHERE ma.mid = m.mid"
+            "        AND ma.role IN ('to','cc','bcc')"
+            f"       AND {_in_clause('ma.addr', f.to_addrs)})"
+        )
+        params.extend(f.to_addrs)
+
+    if f.domains:
+        # Any role: `?domain=amazon.com` means "this message involves amazon.com", which is
+        # what makes `?label=receipt&domain=amazon.com` read the way a caller expects.
+        where.append(
+            "EXISTS (SELECT 1 FROM message_addresses ma WHERE ma.mid = m.mid"
+            f"       AND {_in_clause('ma.domain', f.domains)})"
+        )
+        params.extend(f.domains)
+
+    if f.from_domains:
+        where.append(
+            "EXISTS (SELECT 1 FROM message_addresses ma WHERE ma.mid = m.mid"
+            f"       AND ma.role = 'from' AND {_in_clause('ma.domain', f.from_domains)})"
+        )
+        params.extend(f.from_domains)
+
+    if f.has_attachment is True:
+        where.append(_ATTACHMENT_PREDICATE)
+    elif f.has_attachment is False:
+        where.append(f"NOT {_ATTACHMENT_PREDICATE}")
+
+    # NULL sent_ts means the Date header was unparseable. `sent_ts >= ?` evaluates to NULL
+    # for those rows and drops them -- so a date filter would silently hide exactly the
+    # mail parse.py goes out of its way to admit. Undated mail is INCLUDED by default and
+    # dropped only when a caller says so out loud.
+    if f.after_ts is not None:
+        where.append("(m.sent_ts IS NULL OR m.sent_ts >= ?)")
+        params.append(f.after_ts)
+    if f.before_ts is not None:
+        where.append("(m.sent_ts IS NULL OR m.sent_ts <= ?)")
+        params.append(f.before_ts)
+
+    if f.undated == "exclude":
+        where.append("m.sent_ts IS NOT NULL")
+    elif f.undated == "only":
+        where.append("m.sent_ts IS NULL")
+
+    if f.q:
+        # A set-membership predicate, which imposes no order -- so this composes with the
+        # cursor stream. The standing objection to mixing search with the poll is about
+        # SORTING by relevance, where the sort key and the resume key would disagree.
+        where.append("m.mid IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?)")
+        params.append(f.q)
+
+    return where, params
+
+
+SEARCH_ORDERS = {
+    # NULL sent_ts means the Date header was unparseable. Such a message is admitted and
+    # sorted last rather than dropped -- losing mail over a bad header is the failure this
+    # service exists to prevent.
+    "relevance": "m.mid DESC",
+    "sent_desc": "m.sent_ts IS NULL, m.sent_ts DESC",
+    "sent_asc": "m.sent_ts IS NULL, m.sent_ts ASC",
+}
+
+
+def search_page(conn: sqlite3.Connection, filt: MessageFilter, *, order: str,
+                limit: int, offset: int,
+                legacy_since_date: Optional[str] = None,
+                legacy_until_date: Optional[str] = None,
+                ) -> tuple[list[sqlite3.Row], int]:
+    """(rows, total) for the offset-paginated query surface.
+
+    Lives here rather than in the router for the same reason `build_where` does: it was the
+    one place that assembled a WHERE clause inline, and an inline WHERE is a place a clause
+    gets forgotten when a new one is added.
+
+    Offset-paginated on purpose. Search is a different access pattern from the poll, and
+    conflating them would hand out cursor tokens whose ordering does not match the cursor.
+    """
+    clauses, params = build_where(filt)
+
+    # The original since_date/until_date pair, preserved bug-for-bug. They compare against
+    # the `sent_on` TEXT column, so a NULL there -- an unparseable Date header -- fails the
+    # comparison and the message is dropped. `after`/`before` on MessageFilter do not do
+    # that. Changing these would change what an existing caller's query means, which is a
+    # /v2 change, so they keep working exactly as they did.
+    if legacy_since_date:
+        clauses.append("m.sent_on >= ?")
+        params.append(legacy_since_date)
+    if legacy_until_date:
+        clauses.append("m.sent_on <= ?")
+        params.append(legacy_until_date)
+
+    clause = " AND ".join(clauses) if clauses else "1"
+    total = conn.execute(
+        f"SELECT COUNT(*) FROM messages m WHERE {clause}", params
+    ).fetchone()[0]
+    rows = conn.execute(
+        f"SELECT m.* FROM messages m WHERE {clause} "
+        f"ORDER BY {SEARCH_ORDERS[order]} LIMIT ? OFFSET ?",
+        (*params, limit, offset),
+    ).fetchall()
+    return rows, total
+
+
+
 def messages_since(
     conn: sqlite3.Connection,
     since: int,
     limit: int,
     folders: Iterable[str] = (),
     state: str = "all",
+    filt: Optional[MessageFilter] = None,
 ) -> tuple[list[sqlite3.Row], bool, int]:
     """(rows, has_more, watermark). Ordered by cursor, always.
 
@@ -495,24 +710,12 @@ def messages_since(
     `limit + 1` rows are fetched so that `has_more` is a fact rather than an inference
     from "the page came back full".
     """
-    where = ["m.cursor_seq > ?"]
-    params: list[object] = [since]
+    if filt is None:
+        filt = MessageFilter.of(folders=folders, state=state)
+    clauses, filt_params = build_where(filt)
 
-    folders = tuple(folders)
-    if folders:
-        # A message that MOVED OUT of a filtered folder must still reach a consumer
-        # filtering on it, or that consumer never learns it left. The join is on the
-        # message's files, and a tombstoned file still carries its folder.
-        marks = ",".join("?" for _ in folders)
-        where.append(
-            f"EXISTS (SELECT 1 FROM message_files f JOIN folders fo ON fo.id = f.folder_id"
-            f"        WHERE f.mid = m.mid AND fo.name IN ({marks}))"
-        )
-        params.extend(folders)
-
-    if state in ("present", "deleted"):
-        where.append("m.state = ?")
-        params.append(state)
+    where = ["m.cursor_seq > ?", *clauses]
+    params: list[object] = [since, *filt_params]
 
     # Read BEFORE the page query, and the order is load-bearing. A row committed after
     # this read gets a number above it, so resuming from it cannot skip that row. Read it

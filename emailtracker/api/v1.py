@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from datetime import datetime
 from email import message_from_bytes, policy
 from pathlib import Path
 from typing import Annotated, Optional
@@ -142,6 +143,77 @@ def _cursor_error(exc: Exception, conn) -> HTTPException:
     })
 
 
+def _instant(value: Optional[str], field: str) -> Optional[int]:
+    """An ISO day, an ISO datetime, or epoch seconds -> epoch seconds.
+
+    422 on anything else, rather than ignoring it. A silently dropped date filter returns a
+    larger set than the caller asked for and looks like a working query -- which is worse
+    than a rejected one, because nothing about the response says the filter did not apply.
+    """
+    if value is None or value == "":
+        return None
+    raw = value.strip()
+    if raw.isdigit() or (raw.startswith("-") and raw[1:].isdigit()):
+        return int(raw)
+    text = raw
+    if len(text) == 10:                       # a bare day means midnight local
+        text += "T00:00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        raise HTTPException(422, {
+            "code": "bad_date",
+            "message": "expected an ISO date, an ISO datetime, or epoch seconds",
+            "detail": {"field": field},
+        }) from None
+    if parsed.tzinfo is None:
+        parsed = parsed.astimezone()          # TZ is deliberately required of the container
+    return int(parsed.timestamp())
+
+
+def _filter(
+    *, folder, state, thread_id, from_, to, domain, from_domain,
+    has_attachment, after, before, undated, q,
+) -> store.MessageFilter:
+    """Every filter parameter, parsed once, for both the poll and search.
+
+    Repeated values of one parameter are OR; different parameters are AND. `folder=` has
+    always meant OR, and a second parameter meaning AND would be a trap that returns
+    plausible non-empty wrong answers instead of an error.
+    """
+    return store.MessageFilter(
+        folders=tuple(folder or ()),
+        state=state,
+        thread_ids=tuple(thread_id or ()),
+        # Addresses are stored lowercased, so a caller's casing must not decide the answer.
+        from_addrs=tuple(a.strip().lower() for a in (from_ or ()) if a.strip()),
+        to_addrs=tuple(a.strip().lower() for a in (to or ()) if a.strip()),
+        domains=tuple(d.strip().lower().lstrip("@") for d in (domain or ()) if d.strip()),
+        from_domains=tuple(
+            d.strip().lower().lstrip("@") for d in (from_domain or ()) if d.strip()
+        ),
+        has_attachment=has_attachment,
+        after_ts=_instant(after, "after"),
+        before_ts=_instant(before, "before"),
+        undated=undated,
+        q=(q or "").strip(),
+    )
+
+
+def _bad_query(exc: Exception, q: str) -> HTTPException:
+    """FTS5 rejects a malformed MATCH expression.
+
+    400 and not a 409: a consumer must be able to tell "your query is malformed" from "you
+    fell behind", because the recovery for the second one is to discard its cursor and
+    replay, and doing that on every poll forever is what happens if the two are confused.
+    SQLite's own message is the most useful thing to hand back -- swallowing it would leave
+    the caller guessing which half of the query was wrong.
+    """
+    return HTTPException(400, {
+        "code": "bad_query", "message": str(exc), "detail": {"q": q},
+    })
+
+
 @router.get("/messages", response_model=S.MessagePage)
 def list_messages(
     request: Request,
@@ -150,12 +222,28 @@ def list_messages(
     limit: int = Query(100, ge=1, le=MAX_LIMIT),
     folder: Annotated[list[str], Query()] = None,
     state: str = Query("all", pattern="^(all|present|deleted)$"),
+    thread_id: Annotated[list[str], Query()] = None,
+    from_: Annotated[list[str], Query(alias="from")] = None,
+    to: Annotated[list[str], Query()] = None,
+    domain: Annotated[list[str], Query()] = None,
+    from_domain: Annotated[list[str], Query()] = None,
+    has_attachment: Optional[bool] = None,
+    after: Optional[str] = None,
+    before: Optional[str] = None,
+    undated: str = Query("include", pattern="^(include|exclude|only)$"),
+    q: Optional[str] = None,
 ) -> S.MessagePage:
     """The poll.
 
     Ordered by cursor, always — there is deliberately no `order=` parameter. A stream
     sorted by anything other than its resume key silently skips messages. Sorting by date
     is what /v1/search is for.
+
+    Every filter here narrows the stream without reordering it, which is why they compose
+    with the cursor at all. Two consequences worth knowing, both documented for consumers:
+    a filtered stream still delivers a message that STOPS matching `folder=` (the file row
+    is tombstoned, not deleted), but `q=` cannot promise that — there is no tombstone for
+    "used to match this text".
     """
     conn = _conn(request)
     try:
@@ -163,9 +251,17 @@ def list_messages(
     except store.StoreError as exc:
         raise _cursor_error(exc, conn) from exc
 
-    rows, has_more, watermark = store.messages_since(
-        conn, since=since_seq, limit=limit, folders=folder or (), state=state
+    filt = _filter(
+        folder=folder, state=state, thread_id=thread_id, from_=from_, to=to,
+        domain=domain, from_domain=from_domain, has_attachment=has_attachment,
+        after=after, before=before, undated=undated, q=q,
     )
+    try:
+        rows, has_more, watermark = store.messages_since(
+            conn, since=since_seq, limit=limit, filt=filt
+        )
+    except sqlite3.OperationalError as exc:
+        raise _bad_query(exc, filt.q) from exc
     sync, warnings = _sync_block(conn)
     return S.MessagePage(
         messages=[_summary(conn, r, since_seq) for r in rows],
@@ -492,67 +588,57 @@ def _raw_bytes(conn, row: sqlite3.Row) -> tuple[bytes, str]:
 def search(
     request: Request,
     client: Annotated[Client, Depends(require_scope(READ))],
-    q: str = Query(..., min_length=1),
+    q: Optional[str] = Query(None, min_length=1),
     folder: Annotated[list[str], Query()] = None,
+    state: str = Query("all", pattern="^(all|present|deleted)$"),
+    thread_id: Annotated[list[str], Query()] = None,
+    from_: Annotated[list[str], Query(alias="from")] = None,
+    to: Annotated[list[str], Query()] = None,
+    domain: Annotated[list[str], Query()] = None,
+    from_domain: Annotated[list[str], Query()] = None,
+    has_attachment: Optional[bool] = None,
+    after: Optional[str] = None,
+    before: Optional[str] = None,
+    undated: str = Query("include", pattern="^(include|exclude|only)$"),
     since_date: Optional[str] = None,
     until_date: Optional[str] = None,
     order: str = Query("relevance", pattern="^(relevance|sent_desc|sent_asc)$"),
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
 ) -> dict:
-    """Full-text search.
+    """The general query surface: every filter the poll has, plus date sorting.
 
     Offset-paginated on purpose. Search is a different access pattern from the poll, and
     conflating them would hand out cursor tokens whose ordering does not match the cursor.
+
+    `q` is optional, so this also answers "everything matching these filters, newest
+    first" — the question a poll deliberately cannot answer, because a cursor stream
+    sorted by date silently skips messages.
+
+    `since_date`/`until_date` are the older pair and keep their exact behaviour: they
+    compare against the `sent_on` text column and therefore DROP a message whose Date
+    header could not be parsed. `after`/`before` are the ones to use — they keep undated
+    mail unless you exclude it out loud. Changing what the old pair means would be a /v2
+    change, so both are served.
     """
     conn = _conn(request)
-    where = ["m.mid IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?)"]
-    params: list[object] = [q]
-
-    if folder:
-        marks = ",".join("?" for _ in folder)
-        where.append(
-            f"EXISTS (SELECT 1 FROM message_files f JOIN folders fo ON fo.id = f.folder_id"
-            f" WHERE f.mid = m.mid AND fo.name IN ({marks}))"
-        )
-        params.extend(folder)
-    if since_date:
-        where.append("m.sent_on >= ?")
-        params.append(since_date)
-    if until_date:
-        where.append("m.sent_on <= ?")
-        params.append(until_date)
-
-    # NULL sent_ts means the Date header was unparseable. Such a message is admitted and
-    # sorted last rather than dropped -- losing mail over a bad header is the failure this
-    # service exists to prevent.
-    ordering = {
-        "relevance": "m.mid DESC",
-        "sent_desc": "m.sent_ts IS NULL, m.sent_ts DESC",
-        "sent_asc": "m.sent_ts IS NULL, m.sent_ts ASC",
-    }[order]
-
-    clause = " AND ".join(where)
+    filt = _filter(
+        folder=folder, state=state, thread_id=thread_id, from_=from_, to=to,
+        domain=domain, from_domain=from_domain, has_attachment=has_attachment,
+        after=after, before=before, undated=undated, q=q,
+    )
     try:
-        total = conn.execute(
-            f"SELECT COUNT(*) FROM messages m WHERE {clause}", params
-        ).fetchone()[0]
-        rows = conn.execute(
-            f"SELECT m.* FROM messages m WHERE {clause} ORDER BY {ordering} "
-            f"LIMIT ? OFFSET ?",
-            (*params, limit, offset),
-        ).fetchall()
+        rows, total = store.search_page(
+            conn, filt, order=order, limit=limit, offset=offset,
+            legacy_since_date=since_date, legacy_until_date=until_date,
+        )
     except sqlite3.OperationalError as exc:
-        # FTS5 rejects malformed MATCH expressions. That is the caller's mistake, and
-        # SQLite's own message is the most useful thing to hand back — swallowing it
-        # would leave them guessing which half of the query was wrong.
-        raise HTTPException(400, {
-            "code": "bad_query", "message": str(exc), "detail": {"q": q},
-        }) from exc
+        raise _bad_query(exc, filt.q) from exc
 
     sync, _ = _sync_block(conn)
     return {
-        "results": [_summary(conn, r, since=-1).model_dump(by_alias=True) for r in rows],
+        "results": [_summary(conn, r, since=-1).model_dump(by_alias=True)
+                    for r in rows],
         "total": total,
         "limit": limit,
         "offset": offset,
