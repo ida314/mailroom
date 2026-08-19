@@ -7,6 +7,8 @@ import inspect
 import textwrap
 from pathlib import Path
 
+import pytest
+
 from emailtracker import maildirfs as md
 from tests.conftest import SIMPLE, deliver, snapshot
 
@@ -38,7 +40,10 @@ def test_a_missing_or_typoed_path_is_not_a_maildir_and_creates_nothing(tmp_path:
     ghost = tmp_path / "not" / "there"
     assert md.is_maildir(ghost) is False
     assert md.is_maildir(None) is False
-    assert list(md.scan_folder(ghost, "INBOX")) == []
+    # Scanning it raises rather than returning an empty list: "there is nothing here" and
+    # "there is no here" are different answers, and only one of them means no mail.
+    with pytest.raises(OSError):
+        list(md.scan_folder(ghost, "INBOX"))
     assert not ghost.exists()
 
 
@@ -115,3 +120,16 @@ def test_an_unreadable_file_is_an_error_value_not_an_exception(maildir: Path):
     r = md.read(f)
     assert not r.ok
     assert "FileNotFoundError" in r.error
+
+
+def test_a_folder_that_cannot_be_listed_raises_rather_than_reporting_empty(maildir: Path):
+    """An unreadable directory is not an empty one. Swallowing the error here would make
+    the caller conclude every message in the folder had been deleted — the exact
+    absence-as-evidence failure the rest of this service is built to avoid."""
+    deliver(maildir, SIMPLE, uniq="a,U=1", flags="S")
+    (maildir / "cur").chmod(0o000)
+    try:
+        with pytest.raises(OSError):
+            list(md.scan_folder(maildir, "INBOX"))
+    finally:
+        (maildir / "cur").chmod(0o755)

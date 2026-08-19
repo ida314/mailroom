@@ -59,6 +59,9 @@ class MessageSummary(BaseModel):
 
     size_bytes: int = 0
     flags: list[str] = Field(default_factory=list)
+    # True when a write was accepted by the mail server but this local copy has not caught
+    # up yet. The flags above already reflect the change.
+    flags_pending: bool = False
     locations: list[Location] = Field(default_factory=list)
     has_attachments: bool = False
     attachments: list[AttachmentOut] = Field(default_factory=list)
@@ -75,6 +78,19 @@ class MessageDetail(MessageSummary):
     body_text: str = ""
     body_html: str = ""
     headers: Optional[list[list[str]]] = None
+
+
+class FlagChange(BaseModel):
+    add: list[str] = Field(default_factory=list)
+    remove: list[str] = Field(default_factory=list)
+    # Optional while a message lives in exactly one folder. Required when it does not,
+    # because guessing would silently act on the wrong copy.
+    folder: Optional[str] = None
+
+
+class MoveRequest(BaseModel):
+    to: str
+    source: Optional[str] = None
 
 
 class SyncBlock(BaseModel):

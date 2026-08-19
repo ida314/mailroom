@@ -163,14 +163,16 @@ def scan_folder(directory: Path, folder: str) -> Iterator[MailFile]:
     pass needs are all in the directory entry, so a full sweep of a large mailbox costs
     one `scandir` per folder and no reads at all — which is what makes "rescan everything
     after each sync" cheaper than watching the tree with inotify.
+
+    **Raises OSError if a directory cannot be listed.** Swallowing that would report an
+    unreadable folder as an empty one, and the caller would then conclude every message in
+    it had been deleted. A single unreadable *entry* is still skipped rather than fatal —
+    one quarantined file must not hide the four thousand behind it — but a folder that
+    cannot be enumerated is not evidence about its contents.
     """
     for subdir in SUBDIRS:
         target = directory / subdir
-        try:
-            entries = os.scandir(target)
-        except OSError:
-            continue
-        with entries:
+        with os.scandir(target) as entries:
             for entry in entries:
                 if entry.name.startswith("."):
                     continue  # mbsync state, and Maildir says nothing else lives here

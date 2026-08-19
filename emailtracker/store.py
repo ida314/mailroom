@@ -165,6 +165,30 @@ CREATE TABLE IF NOT EXISTS attachments (
     PRIMARY KEY (mid, part_path)
 ) WITHOUT ROWID;
 
+-- A write that has been accepted by the mail server but is not yet visible in the local
+-- Maildir, because only mbsync brings changes back down. Until the next sync confirms it,
+-- responses overlay the intent onto the reported flags and say flags_pending -- which is
+-- honest in both directions: the change really happened, and this copy has not caught up.
+--
+-- A write the server later reverts (a read-only mailbox, a message expunged elsewhere)
+-- is marked reverted rather than quietly forgotten, and surfaces in /v1/status.
+CREATE TABLE IF NOT EXISTS pending_writes (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    mid          INTEGER NOT NULL REFERENCES messages(mid) ON DELETE CASCADE,
+    folder       TEXT NOT NULL,
+    kind         TEXT NOT NULL,          -- flags | move
+    add_flags    TEXT NOT NULL DEFAULT '',
+    remove_flags TEXT NOT NULL DEFAULT '',
+    destination  TEXT NOT NULL DEFAULT '',
+    client       TEXT NOT NULL DEFAULT '',
+    requested_at TEXT NOT NULL,
+    requested_scan INTEGER NOT NULL DEFAULT 0,
+    confirmed_at TEXT,
+    reverted_at  TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_pending_open ON pending_writes(mid)
+    WHERE confirmed_at IS NULL AND reverted_at IS NULL;
+
 CREATE TABLE IF NOT EXISTS sync_runs (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
     trigger      TEXT NOT NULL,
@@ -450,6 +474,47 @@ def next_cursor_of(rows: list[sqlite3.Row], since: int) -> int:
     return rows[-1]["cursor_seq"] if rows else since
 
 
+# How many completed scans a write may go unconfirmed before it is called reverted. Two,
+# not one: a write issued while a sync was already running is not observable until the
+# scan after it.
+REVERT_AFTER_SCANS = 2
+
+
+def record_pending_write(conn: sqlite3.Connection, mid: int, folder: str, kind: str,
+                         *, add=(), remove=(), destination: str = "",
+                         client: str = "") -> int:
+    conn.execute(
+        "INSERT INTO pending_writes (mid, folder, kind, add_flags, remove_flags,"
+        " destination, client, requested_at, requested_scan) VALUES (?,?,?,?,?,?,?,?,?)",
+        (mid, folder, kind, ",".join(sorted(add)), ",".join(sorted(remove)),
+         destination, client, utcnow(), int(meta_get(conn, "scan_id", "0"))),
+    )
+    return conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+
+
+def open_writes(conn: sqlite3.Connection, mid: int) -> list[sqlite3.Row]:
+    return conn.execute(
+        "SELECT * FROM pending_writes WHERE mid = ? AND confirmed_at IS NULL "
+        "AND reverted_at IS NULL ORDER BY id",
+        (mid,),
+    ).fetchall()
+
+
+def overlay_flags(flags: set[str], writes: list[sqlite3.Row]) -> set[str]:
+    """Apply accepted-but-not-yet-synced writes to what the Maildir currently says.
+
+    Without this a consumer that just marked a message seen would read it back as unseen
+    for up to one sync interval and reasonably conclude its write was lost.
+    """
+    out = set(flags)
+    for w in writes:
+        if w["kind"] != "flags":
+            continue
+        out |= {f for f in (w["add_flags"] or "").split(",") if f}
+        out -= {f for f in (w["remove_flags"] or "").split(",") if f}
+    return out
+
+
 def message_by_id(conn: sqlite3.Connection, public: str) -> Optional[sqlite3.Row]:
     return conn.execute("SELECT * FROM messages WHERE id = ?", (public,)).fetchone()
 
@@ -483,6 +548,17 @@ def last_successful_sync(conn: sqlite3.Connection) -> Optional[sqlite3.Row]:
     return conn.execute(
         "SELECT * FROM sync_runs WHERE outcome = 'ok' ORDER BY id DESC LIMIT 1"
     ).fetchone()
+
+
+def write_counts(conn: sqlite3.Connection) -> dict:
+    """Open and recently-reverted write counts. A non-zero reverted count is the signal
+    that the server is refusing writes -- the state that otherwise presents only as
+    "my flags keep coming back"."""
+    row = conn.execute(
+        "SELECT SUM(confirmed_at IS NULL AND reverted_at IS NULL) AS open,"
+        " SUM(reverted_at IS NOT NULL) AS reverted FROM pending_writes"
+    ).fetchone()
+    return {"pending": row["open"] or 0, "reverted": row["reverted"] or 0}
 
 
 def consecutive_failures(conn: sqlite3.Connection) -> int:

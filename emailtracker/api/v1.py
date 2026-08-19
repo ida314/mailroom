@@ -17,7 +17,7 @@ from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 
-from .. import config, health, parse as parse_mod, store
+from .. import config, health, imapwrite, parse as parse_mod, store
 from ..auth import READ, WRITE, Client
 from . import schemas as S
 from .deps import require_scope
@@ -57,7 +57,10 @@ def _summary(conn, row: sqlite3.Row, since: int) -> S.MessageSummary:
         )
         for f in files
     ]
-    flags = sorted({flag for loc in locations if not loc.deleted for flag in loc.flags})
+    pending = store.open_writes(conn, row["mid"])
+    flags = sorted(store.overlay_flags(
+        {flag for loc in locations if not loc.deleted for flag in loc.flags}, pending
+    ))
 
     if row["state"] == "deleted":
         change_kind = "deleted"
@@ -89,6 +92,7 @@ def _summary(conn, row: sqlite3.Row, since: int) -> S.MessageSummary:
         thread_id=row["thread_id"],
         size_bytes=row["size_bytes"],
         flags=flags,
+        flags_pending=bool(pending),
         locations=locations,
         has_attachments=bool(row["has_attachments"]),
         attachments=[
@@ -269,6 +273,157 @@ def get_attachment(
             "X-Content-Type-Options": "nosniff",
             "Content-Length": str(len(payload)),
         },
+    )
+
+
+def _writer(request: Request) -> imapwrite.ImapWriter:
+    writer = getattr(request.app.state, "writer", None)
+    if writer is None:
+        raise HTTPException(503, {
+            "code": "writes_not_configured",
+            "message": "this instance has no IMAP credentials and cannot write",
+            "detail": {},
+        })
+    return writer
+
+
+def _target_folder(conn, row: sqlite3.Row, requested: Optional[str]) -> str:
+    live = [f["folder"] for f in store.files_of(conn, row["mid"])
+            if f["deleted_at"] is None]
+    if requested:
+        if requested not in live:
+            raise HTTPException(409, {
+                "code": "message_moved",
+                "message": f"this message is not in {requested!r} any more",
+                "detail": {"folders": live},
+            })
+        return requested
+    if not live:
+        raise HTTPException(409, {
+            "code": "message_gone",
+            "message": "this message has no live copy to write to",
+            "detail": {},
+        })
+    if len(live) > 1:
+        # It exists in more than one folder -- a Sent copy, or a move mid-flight. Guessing
+        # would silently act on the wrong one.
+        raise HTTPException(409, {
+            "code": "folder_ambiguous",
+            "message": "this message exists in more than one folder; name one",
+            "detail": {"folders": live},
+        })
+    return live[0]
+
+
+def _write_failed(exc: Exception):
+    if isinstance(exc, imapwrite.MessageNotOnServer):
+        return HTTPException(409, {
+            "code": "message_moved",
+            "message": str(exc),
+            "detail": {"retry_after_sync": True},
+        })
+    return HTTPException(502, {
+        "code": "upstream_write_failed",
+        "message": str(exc),
+        "detail": {},
+    })
+
+
+@router.patch("/messages/{message_id:path}/flags", response_model=S.MessageDetail)
+def set_flags(
+    request: Request,
+    message_id: str,
+    body: S.FlagChange,
+    client: Annotated[Client, Depends(require_scope(WRITE))],
+) -> S.MessageDetail:
+    """Set or clear IMAP flags.
+
+    The change is issued to the mail server, not written into the Maildir — see
+    emailtracker/imapwrite.py for why a Maildir write silently diverges. So this either
+    returns an error or actually happened; there is no "queued and hopefully applied".
+
+    What it is NOT yet is *locally* visible: only mbsync brings changes back down. Until
+    the next sync the response overlays the change and reports `flags_pending: true`.
+    """
+    conn = store.reader(request.app.state.db_path)
+    row = _lookup(conn, message_id)
+    writer = _writer(request)
+    folder = _target_folder(conn, row, body.folder)
+
+    try:
+        imapwrite.normalize_flags(body.add)
+        imapwrite.normalize_flags(body.remove)
+    except ValueError as exc:
+        raise HTTPException(422, {
+            "code": "unknown_flag",
+            "message": f"not a flag this mailbox can carry: {exc}",
+            "detail": {"known": sorted(imapwrite.FLAG_TO_IMAP)},
+        }) from exc
+
+    if not body.add and not body.remove:
+        return get_message(request, message_id, client)
+
+    try:
+        writer.set_flags(folder, message_id, add=body.add, remove=body.remove)
+    except Exception as exc:  # noqa: BLE001 — every failure becomes a status
+        raise _write_failed(exc) from exc
+
+    canonical = lambda names: {imapwrite.MAILDIR_ALIASES.get(n.lower(), n.lower())
+                               for n in names}
+    store.record_pending_write(
+        conn, row["mid"], folder, "flags",
+        add=canonical(body.add), remove=canonical(body.remove), client=client.name,
+    )
+    _bump(conn, row["mid"])
+    return get_message(request, message_id, client)
+
+
+@router.post("/messages/{message_id:path}/move", response_model=S.MessageDetail)
+def move_message(
+    request: Request,
+    message_id: str,
+    body: S.MoveRequest,
+    client: Annotated[Client, Depends(require_scope(WRITE))],
+) -> S.MessageDetail:
+    """Move a message between folders. Archiving is a move.
+
+    There is deliberately no delete endpoint: deletion is a move to Trash, and expunging
+    is the user's business in their own mail client. A dumb pipe should not be able to
+    destroy mail in one HTTP call.
+    """
+    conn = store.reader(request.app.state.db_path)
+    row = _lookup(conn, message_id)
+    writer = _writer(request)
+    source = _target_folder(conn, row, body.source)
+
+    known = {f["name"] for f in store.folder_rows(conn)}
+    if body.to not in known:
+        raise HTTPException(404, {
+            "code": "folder_not_found",
+            "message": f"no folder named {body.to!r}",
+            "detail": {"folders": sorted(known)},
+        })
+    if body.to == source:
+        raise HTTPException(422, {
+            "code": "same_folder", "message": "already there", "detail": {},
+        })
+
+    try:
+        writer.move(source, message_id, body.to)
+    except Exception as exc:  # noqa: BLE001
+        raise _write_failed(exc) from exc
+
+    store.record_pending_write(conn, row["mid"], source, "move",
+                               destination=body.to, client=client.name)
+    _bump(conn, row["mid"])
+    return get_message(request, message_id, client)
+
+
+def _bump(conn, mid: int) -> None:
+    """A write changes what a consumer would observe, so it moves in the stream."""
+    conn.execute(
+        "UPDATE messages SET cursor_seq = ?, updated_at = ? WHERE mid = ?",
+        (store.next_seq(conn), store.utcnow(), mid),
     )
 
 
@@ -528,6 +683,10 @@ def status(
         "mbsync": {"enabled": getattr(request.app.state, "syncer", None) is not None,
                    "interval_seconds": config.SYNC_INTERVAL},
         "clients": request.app.state.clients.names,
+        "writes": {
+            "enabled": getattr(request.app.state, "writer", None) is not None,
+            **store.write_counts(conn),
+        },
         "build": {
             "version": request.app.state.version,
             "revision": config.REVISION or None,

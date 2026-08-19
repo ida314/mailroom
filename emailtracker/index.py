@@ -103,6 +103,7 @@ def scan(conn: sqlite3.Connection, root: Path,
         for mid in dirty:
             _settle(conn, mid, result)
 
+        _reconcile_writes(conn, result)
         _refresh_counts(conn)
         conn.execute("COMMIT")
     except Exception:
@@ -437,6 +438,63 @@ def _settle(conn, mid: int, result: ScanResult) -> None:
     if not just_created and state != "deleted":
         result.updated += 1
     _reindex_fts(conn, mid)
+
+
+def _reconcile_writes(conn, result: ScanResult) -> None:
+    """Decide what became of writes the server accepted but the Maildir had not caught up
+    with yet.
+
+    Confirmed when the local copy now agrees. Reverted when it still does not after a
+    couple of clean scans -- which is what a read-only mailbox, or a message expunged
+    from under us, actually looks like from here. Neither outcome is inferred silently:
+    the row records which it was, and /v1/status counts them.
+    """
+    if result.folders_failed:
+        # A degraded scan cannot conclude that a write failed to land, for the same
+        # reason it cannot conclude that a message was deleted.
+        return
+
+    for w in conn.execute(
+        "SELECT * FROM pending_writes WHERE confirmed_at IS NULL AND reverted_at IS NULL"
+    ).fetchall():
+        files = conn.execute(
+            "SELECT f.flags, fo.name AS folder FROM message_files f "
+            "JOIN folders fo ON fo.id = f.folder_id "
+            "WHERE f.mid = ? AND f.deleted_at IS NULL",
+            (w["mid"],),
+        ).fetchall()
+
+        if w["kind"] == "move":
+            landed = any(f["folder"] == w["destination"] for f in files)
+        else:
+            add = {f for f in (w["add_flags"] or "").split(",") if f}
+            remove = {f for f in (w["remove_flags"] or "").split(",") if f}
+            here = [f for f in files if f["folder"] == w["folder"]]
+            landed = bool(here) and all(
+                add <= set(filter(None, f["flags"].split(",")))
+                and not (remove & set(filter(None, f["flags"].split(","))))
+                for f in here
+            )
+
+        if landed:
+            conn.execute("UPDATE pending_writes SET confirmed_at = ? WHERE id = ?",
+                         (store.utcnow(), w["id"]))
+            dirty_mid = w["mid"]
+        elif result.scan_id - w["requested_scan"] >= store.REVERT_AFTER_SCANS:
+            conn.execute("UPDATE pending_writes SET reverted_at = ? WHERE id = ?",
+                         (store.utcnow(), w["id"]))
+            dirty_mid = w["mid"]
+        else:
+            continue
+        # The overlay just changed, so the message's observable state did too.
+        _bump(conn, dirty_mid)
+
+
+def _bump(conn, mid: int) -> None:
+    conn.execute(
+        "UPDATE messages SET cursor_seq = ?, updated_at = ? WHERE mid = ?",
+        (store.next_seq(conn), store.utcnow(), mid),
+    )
 
 
 def _reindex_fts(conn, mid: int) -> None:

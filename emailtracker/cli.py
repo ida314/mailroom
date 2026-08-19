@@ -162,6 +162,7 @@ def cmd_serve(args) -> int:
         clients_file=Path(args.clients) if args.clients else None,
         run_sync=not args.no_sync,
         sync_interval=args.interval,
+        allow_writes=not args.read_only,
     )
     uvicorn.run(app, host=args.host or config.HOST, port=args.port or config.PORT,
                 access_log=False)  # access logs would record /v1/search?q=
@@ -198,6 +199,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--interval", type=int, help="seconds between syncs")
     p.add_argument("--no-sync", action="store_true",
                    help="serve the index without running mbsync")
+    p.add_argument("--read-only", action="store_true",
+                   help="serve without IMAP write credentials")
     p.set_defaults(func=cmd_serve)
 
     return parser

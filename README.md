@@ -81,6 +81,8 @@ GET  /v1/messages/{id}/raw        the original bytes, with ETag
 GET  /v1/messages/{id}/attachments/{part}
 GET  /v1/search?q=                FTS5; offset-paginated, not cursor-paginated
 GET  /v1/threads/{thread_id}
+PATCH /v1/messages/{id}/flags     {"add": ["seen"], "remove": [], "folder": "INBOX"}
+POST /v1/messages/{id}/move       {"to": "Archive"}
 POST /v1/sync                     ask for a sync now; 202, coalesces onto a run in flight
 GET  /v1/sync/runs                recent runs, verbatim
 ```
@@ -109,6 +111,23 @@ The guarantee is **at-least-once, compacted, ordered by learning-time**:
 - You cannot silently miss a message. The only ways to fall behind are 409s:
   `cursor_epoch_mismatch` (the index was rebuilt) and `cursor_ahead_of_index` (index.db
   was restored from a backup). Neither is ever an empty 200.
+
+### Writing
+
+`PATCH /flags` and `POST /move` go straight to the mail server as `UID STORE` and
+`UID MOVE`. A write either returns an error or actually happened — there is no "queued and
+hopefully applied".
+
+What it is *not* immediately is locally visible, because only mbsync brings changes back
+down. Until the next sync the response overlays the change onto `flags` and reports
+`flags_pending: true`; `locations[].flags` still shows what the Maildir says. Once the
+sync confirms it, `flags_pending` clears. A change the mailbox never applies — a read-only
+folder, a message expunged elsewhere — is marked **reverted** after a couple of clean
+scans and counted in `/v1/status`, rather than quietly forgotten. Without that, the only
+symptom is "my flags keep coming back".
+
+There is no delete endpoint. Deletion is a move to Trash; expunging is your business in
+your own mail client.
 
 ### An empty page is not proof of a quiet mailbox
 
@@ -149,6 +168,6 @@ can destroy real mail on the server and must never be used here.
 - index + read API + auth — **done**
 - the daemon owns mbsync — **done**
 - raw, attachments, search, threads — **done**
-- writes via `imapwrite.py` (`PATCH /flags`, `/tags`, `POST /move`)
+- writes via `imapwrite.py` — **done** (flags and move; local tags still to come)
 - container, quadlet, OpenTelemetry
 - `docs/consumers.md` — the migration guide for job-tracker

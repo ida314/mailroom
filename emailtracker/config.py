@@ -52,6 +52,12 @@ ACCOUNT_ADDRESS: str = os.environ.get("EMAILTRACKER_ACCOUNT", "").strip().lower(
 API_TOKENS_FILE: Optional[Path] = _path("EMAILTRACKER_CLIENTS_FILE", None)
 IMAP_PASSWORD_FILE: Optional[Path] = _path("EMAILTRACKER_IMAP_PASSWORD_FILE", None)
 
+# The write path talks to IMAP directly. Host/user are ordinary configuration; the
+# password is a file path, read at connection time.
+IMAP_HOST: str = os.environ.get("EMAILTRACKER_IMAP_HOST", "").strip()
+IMAP_PORT: int = _int("EMAILTRACKER_IMAP_PORT", 993)
+IMAP_USER: str = os.environ.get("EMAILTRACKER_IMAP_USER", "").strip()
+
 MBSYNC_CONFIG: Optional[Path] = _path("EMAILTRACKER_MBSYNC_CONFIG", None)
 MBSYNC_BIN: str = os.environ.get("EMAILTRACKER_MBSYNC_BIN", "mbsync")
 MBSYNC_CHANNEL: str = os.environ.get("EMAILTRACKER_MBSYNC_CHANNEL", "").strip()

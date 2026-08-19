@@ -16,7 +16,7 @@ from fastapi import FastAPI, Request
 from fastapi.exceptions import HTTPException as _HTTPException
 from fastapi.responses import JSONResponse
 
-from .. import __version__, auth, config, health, store, sync as sync_mod
+from .. import __version__, auth, config, health, imapwrite, store, sync as sync_mod
 from . import v1
 
 
@@ -27,6 +27,8 @@ def create_app(
     *,
     run_sync: bool = False,
     sync_interval: Optional[int] = None,
+    writer: Optional[imapwrite.ImapWriter] = None,
+    allow_writes: bool = True,
 ) -> FastAPI:
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
@@ -62,6 +64,21 @@ def create_app(
     app.state.syncer = (
         sync_mod.Syncer(app.state.db_path, app.state.maildir) if run_sync else None
     )
+
+    # Writes need a credential, and an instance without one still serves reads rather
+    # than refusing to start. The write endpoints say so explicitly instead of failing
+    # in a way that looks like the mailbox rejected the change.
+    if writer is not None:
+        app.state.writer = writer
+    elif not allow_writes:
+        app.state.writer = None
+    elif config.IMAP_HOST and config.IMAP_USER and config.IMAP_PASSWORD_FILE:
+        app.state.writer = imapwrite.ImapWriter(imapwrite.connector(
+            config.IMAP_HOST, config.IMAP_PORT, config.IMAP_USER,
+            config.IMAP_PASSWORD_FILE,
+        ))
+    else:
+        app.state.writer = None
 
     app.add_exception_handler(_HTTPException, http_exception_handler)
     app.include_router(v1.router)
