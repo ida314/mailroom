@@ -252,7 +252,7 @@ def _attachments(msg) -> tuple[Attachment, ...]:
         bodies = set()
 
     out: list[Attachment] = []
-    for path, part in _leaf_parts(msg):
+    for path, part in leaf_parts(msg):
         try:
             if id(part) in bodies:
                 continue
@@ -271,8 +271,11 @@ def _attachments(msg) -> tuple[Attachment, ...]:
     return tuple(out)
 
 
-def _leaf_parts(part, prefix: str = "") -> list[tuple[str, object]]:
+def leaf_parts(part, prefix: str = "") -> list[tuple[str, object]]:
     """Leaf MIME parts with their RFC 3501 part addresses ('1', '2.1').
+
+    Public because the API serves attachment bytes by the same address the index recorded,
+    and computing it twice in two places is how the two come to disagree.
 
     Children of a multipart are numbered from 1; a non-multipart message is part '1'.
     Recursing explicitly is what gets nesting right — `walk()` flattens the tree, and the
@@ -295,7 +298,7 @@ def _leaf_parts(part, prefix: str = "") -> list[tuple[str, object]]:
 
     for i, sub in enumerate(subs, start=1):
         path = str(i) if not prefix else f"{prefix}.{i}"
-        out.extend(_leaf_parts(sub, path))
+        out.extend(leaf_parts(sub, path))
     return out
 
 

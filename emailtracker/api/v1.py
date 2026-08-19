@@ -10,11 +10,14 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from email import message_from_bytes, policy
+from pathlib import Path
 from typing import Annotated, Optional
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 
-from .. import config, health, store
+from .. import config, health, parse as parse_mod, store
 from ..auth import READ, WRITE, Client
 from . import schemas as S
 from .deps import require_scope
@@ -184,6 +187,91 @@ def _lookup(conn, message_id: str) -> sqlite3.Row:
     return row
 
 
+# Declared before the catch-all below. `:path` matches slashes, so
+# `/messages/{id}` would otherwise swallow `/messages/{id}/raw` whole and look up a
+# message whose id ends in "/raw".
+@router.get("/messages/{message_id:path}/raw", include_in_schema=True)
+def get_raw(
+    request: Request,
+    message_id: str,
+    client: Annotated[Client, Depends(require_scope(READ))],
+) -> Response:
+    """The original bytes, exactly as they arrived.
+
+    This is the archive guarantee: whatever the parser made of a message, the message
+    itself is always recoverable.
+    """
+    conn = _conn(request)
+    row = _lookup(conn, message_id)
+    raw, sha = _raw_bytes(conn, row)
+
+    etag = f'"{sha}"' if sha else None
+    if etag and request.headers.get("if-none-match") == etag:
+        return Response(status_code=304)
+
+    headers = {"Content-Length": str(len(raw))}
+    if etag:
+        headers["ETag"] = etag
+    return Response(content=raw, media_type="message/rfc822", headers=headers)
+
+
+@router.get("/messages/{message_id:path}/attachments/{part}")
+def get_attachment(
+    request: Request,
+    message_id: str,
+    part: str,
+    client: Annotated[Client, Depends(require_scope(READ))],
+) -> Response:
+    """One MIME part's decoded bytes, read from the Maildir file on demand.
+
+    Nothing is stored twice: the index holds the metadata, the mail file holds the bytes.
+    """
+    conn = _conn(request)
+    row = _lookup(conn, message_id)
+    meta = conn.execute(
+        "SELECT * FROM attachments WHERE mid = ? AND part_path = ?",
+        (row["mid"], part),
+    ).fetchone()
+    if meta is None:
+        raise HTTPException(404, {
+            "code": "part_not_found",
+            "message": f"message has no MIME part {part!r}",
+            "detail": {},
+        })
+
+    raw, _ = _raw_bytes(conn, row)
+    try:
+        msg = message_from_bytes(raw, policy=policy.default)
+        found = dict(parse_mod.leaf_parts(msg)).get(part)
+        payload = found.get_payload(decode=True) if found is not None else None
+    except Exception as exc:  # noqa: BLE001 — a MIME structure nobody anticipated
+        raise HTTPException(409, {
+            "code": "part_undecodable", "message": type(exc).__name__, "detail": {},
+        }) from exc
+    if payload is None:
+        raise HTTPException(409, {
+            "code": "part_undecodable",
+            "message": "the part is present in the index but could not be decoded now",
+            "detail": {},
+        })
+
+    # The filename is attacker-controlled, so it is re-encoded from the stored value via
+    # RFC 5987 rather than reflected into the header. nosniff because the declared type is
+    # the sender's claim, not ours.
+    disposition = "attachment"
+    if meta["filename"]:
+        disposition += f"; filename*=UTF-8''{quote(meta['filename'], safe='')}"
+    return Response(
+        content=payload,
+        media_type=meta["content_type"] or "application/octet-stream",
+        headers={
+            "Content-Disposition": disposition,
+            "X-Content-Type-Options": "nosniff",
+            "Content-Length": str(len(payload)),
+        },
+    )
+
+
 @router.get("/messages/{message_id:path}", response_model=S.MessageDetail)
 def get_message(
     request: Request,
@@ -216,6 +304,137 @@ def get_message_by_query(
     before the application ever sees them. This is the safe form for programmatic clients.
     """
     return get_message(request, id, client, include_body, include_headers)
+
+
+def _live_file(conn, row: sqlite3.Row):
+    """The Maildir file to read this message's bytes from, or None if it is gone.
+
+    Preferred over any cached path: the filename changes every time a flag does, so the
+    one recorded at index time may already be stale.
+    """
+    for f in store.files_of(conn, row["mid"]):
+        if f["deleted_at"] is not None:
+            continue
+        path = Path(f["folder_path"]) / f["subdir"] / f["filename"]
+        if path.exists():
+            return f, path
+    return None, None
+
+
+def _raw_bytes(conn, row: sqlite3.Row) -> tuple[bytes, str]:
+    f, path = _live_file(conn, row)
+    if path is None:
+        # The index knows about this message; the bytes are gone. That is a different
+        # fact from "no such message", and the status says which.
+        raise HTTPException(409, {
+            "code": "message_bytes_gone",
+            "message": "this message is indexed but its file is no longer on disk",
+            "detail": {"state": row["state"]},
+        })
+    try:
+        return path.read_bytes(), (f["content_sha256"] or "")
+    except OSError as exc:
+        raise HTTPException(409, {
+            "code": "message_bytes_unreadable",
+            "message": type(exc).__name__,
+            "detail": {},
+        }) from exc
+
+
+@router.get("/search")
+def search(
+    request: Request,
+    client: Annotated[Client, Depends(require_scope(READ))],
+    q: str = Query(..., min_length=1),
+    folder: Annotated[list[str], Query()] = None,
+    since_date: Optional[str] = None,
+    until_date: Optional[str] = None,
+    order: str = Query("relevance", pattern="^(relevance|sent_desc|sent_asc)$"),
+    limit: int = Query(50, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+) -> dict:
+    """Full-text search.
+
+    Offset-paginated on purpose. Search is a different access pattern from the poll, and
+    conflating them would hand out cursor tokens whose ordering does not match the cursor.
+    """
+    conn = _conn(request)
+    where = ["m.mid IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?)"]
+    params: list[object] = [q]
+
+    if folder:
+        marks = ",".join("?" for _ in folder)
+        where.append(
+            f"EXISTS (SELECT 1 FROM message_files f JOIN folders fo ON fo.id = f.folder_id"
+            f" WHERE f.mid = m.mid AND fo.name IN ({marks}))"
+        )
+        params.extend(folder)
+    if since_date:
+        where.append("m.sent_on >= ?")
+        params.append(since_date)
+    if until_date:
+        where.append("m.sent_on <= ?")
+        params.append(until_date)
+
+    # NULL sent_ts means the Date header was unparseable. Such a message is admitted and
+    # sorted last rather than dropped -- losing mail over a bad header is the failure this
+    # service exists to prevent.
+    ordering = {
+        "relevance": "m.mid DESC",
+        "sent_desc": "m.sent_ts IS NULL, m.sent_ts DESC",
+        "sent_asc": "m.sent_ts IS NULL, m.sent_ts ASC",
+    }[order]
+
+    clause = " AND ".join(where)
+    try:
+        total = conn.execute(
+            f"SELECT COUNT(*) FROM messages m WHERE {clause}", params
+        ).fetchone()[0]
+        rows = conn.execute(
+            f"SELECT m.* FROM messages m WHERE {clause} ORDER BY {ordering} "
+            f"LIMIT ? OFFSET ?",
+            (*params, limit, offset),
+        ).fetchall()
+    except sqlite3.OperationalError as exc:
+        # FTS5 rejects malformed MATCH expressions. That is the caller's mistake, and
+        # SQLite's own message is the most useful thing to hand back — swallowing it
+        # would leave them guessing which half of the query was wrong.
+        raise HTTPException(400, {
+            "code": "bad_query", "message": str(exc), "detail": {"q": q},
+        }) from exc
+
+    sync, _ = _sync_block(conn)
+    return {
+        "results": [_summary(conn, r, since=-1).model_dump(by_alias=True) for r in rows],
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "sync": sync.model_dump(),
+    }
+
+
+@router.get("/threads/{thread_id:path}")
+def get_thread(
+    request: Request,
+    thread_id: str,
+    client: Annotated[Client, Depends(require_scope(READ))],
+) -> dict:
+    conn = _conn(request)
+    rows = conn.execute(
+        "SELECT * FROM messages WHERE thread_id = ? "
+        "ORDER BY sent_ts IS NULL, sent_ts, mid",
+        (thread_id,),
+    ).fetchall()
+    if not rows:
+        raise HTTPException(404, {
+            "code": "thread_not_found", "message": "no such thread", "detail": {},
+        })
+    sync, _ = _sync_block(conn)
+    return {
+        "thread_id": thread_id,
+        "messages": [_summary(conn, r, since=-1).model_dump(by_alias=True) for r in rows],
+        "sync": sync.model_dump(),
+    }
 
 
 @router.get("/folders", response_model=S.FolderList)

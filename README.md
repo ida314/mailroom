@@ -77,6 +77,10 @@ GET  /v1/status                   sync, index, clients, build
 GET  /v1/folders
 GET  /v1/messages?since=&limit=&folder=&state=      the poll
 GET  /v1/messages/{id}            or /v1/message?id=…  (the proxy-safe twin)
+GET  /v1/messages/{id}/raw        the original bytes, with ETag
+GET  /v1/messages/{id}/attachments/{part}
+GET  /v1/search?q=                FTS5; offset-paginated, not cursor-paginated
+GET  /v1/threads/{thread_id}
 POST /v1/sync                     ask for a sync now; 202, coalesces onto a run in flight
 GET  /v1/sync/runs                recent runs, verbatim
 ```
@@ -144,7 +148,7 @@ can destroy real mail on the server and must never be used here.
 - mbsync spike against the real server — *not started; do this first*
 - index + read API + auth — **done**
 - the daemon owns mbsync — **done**
-- raw, attachments, search, threads
+- raw, attachments, search, threads — **done**
 - writes via `imapwrite.py` (`PATCH /flags`, `/tags`, `POST /move`)
 - container, quadlet, OpenTelemetry
 - `docs/consumers.md` — the migration guide for job-tracker
