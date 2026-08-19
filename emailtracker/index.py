@@ -200,6 +200,17 @@ def _upsert_message(conn, parsed: parse_mod.ParsedMessage, mail_file: md.MailFil
         "reply_to": parsed.reply_to,
         "subject": parsed.subject,
         "list_id": parsed.list_id,
+        "bcc_json": json.dumps([list(pair) for pair in parsed.bcc]),
+        "return_path": parsed.return_path,
+        "delivered_to": parsed.delivered_to,
+        "auto_submitted": parsed.auto_submitted,
+        "precedence": parsed.precedence,
+        "list_unsubscribe": parsed.list_unsubscribe,
+        "dkim": parsed.dkim,
+        "spf": parsed.spf,
+        "dmarc": parsed.dmarc,
+        "sent_tz_offset": parsed.sent_tz_offset,
+        "is_own_outbound": 1 if account and parsed.from_addr == account else 0,
         "is_own_outbound": 1 if account and parsed.from_addr == account else 0,
         "sent_at": parsed.sent_at,
         "sent_on": parsed.sent_on,
@@ -302,6 +313,8 @@ def _replace_addresses(conn, mid: int, parsed: parse_mod.ParsedMessage) -> None:
         add("to", addr)
     for _name, addr in parsed.cc:
         add("cc", addr)
+    for _name, addr in parsed.bcc:
+        add("bcc", addr)
 
     conn.executemany(
         "INSERT INTO message_addresses (mid, role, addr, domain) VALUES (?,?,?,?)", rows

@@ -81,7 +81,18 @@ def _summary(conn, row: sqlite3.Row, since: int) -> S.MessageSummary:
         to=_addresses(row["to_json"]),
         cc=_addresses(row["cc_json"]),
         reply_to=row["reply_to"] or "",
+        bcc=_addresses(row["bcc_json"]),
         subject=row["subject"] or "",
+        return_path=row["return_path"] or "",
+        delivered_to=row["delivered_to"] or "",
+        auto_submitted=row["auto_submitted"] or "",
+        precedence=row["precedence"] or "",
+        list_unsubscribe=row["list_unsubscribe"] or "",
+        dkim=row["dkim"],
+        spf=row["spf"],
+        dmarc=row["dmarc"],
+        sent_tz_offset=row["sent_tz_offset"],
+
         list_id=row["list_id"] or "",
         is_own_outbound=bool(row["is_own_outbound"]),
         sent_at=row["sent_at"] or "",
@@ -109,6 +120,17 @@ def _summary(conn, row: sqlite3.Row, since: int) -> S.MessageSummary:
         deleted_at=row["deleted_at"],
         deleted_reason=row["deleted_reason"],
     )
+
+
+def _detail_of(conn, row: sqlite3.Row, since: int) -> S.MessageDetail:
+    """A summary plus its body. Headers are deliberately not offered here — they are a
+    per-message read of the Maildir, and doing that for a thousand-message page would turn
+    one poll into a thousand file reads."""
+    detail = S.MessageDetail(**_summary(conn, row, since).model_dump(by_alias=True))
+    if row["state"] != "deleted":
+        detail.body_text = row["body_text"] or ""
+        detail.body_html = row["body_html"] or ""
+    return detail
 
 
 def _cursor_error(exc: Exception, conn) -> HTTPException:
@@ -214,7 +236,15 @@ def _bad_query(exc: Exception, q: str) -> HTTPException:
     })
 
 
-@router.get("/messages", response_model=S.MessagePage)
+# response_model=None is load-bearing, not laziness. Declaring MessagePage here makes
+# pydantic coerce whatever the handler returns INTO it on the way out -- and since
+# MessagePage types `messages` as list[MessageSummary], returning details would strip every
+# body and answer 200 with the field silently missing. That is the same class of bug as the
+# missing parameter this endpoint is being fixed for, so the response shape is chosen by the
+# handler and the two page models are declared in `responses` for the schema.
+@router.get("/messages", response_model=None, responses={
+    200: {"model": S.MessagePage, "description": "default; no body"},
+})
 def list_messages(
     request: Request,
     client: Annotated[Client, Depends(require_scope(READ))],
@@ -232,7 +262,8 @@ def list_messages(
     before: Optional[str] = None,
     undated: str = Query("include", pattern="^(include|exclude|only)$"),
     q: Optional[str] = None,
-) -> S.MessagePage:
+    include_body: bool = False,
+) -> "S.MessagePage | S.MessageDetailPage":
     """The poll.
 
     Ordered by cursor, always — there is deliberately no `order=` parameter. A stream
@@ -263,13 +294,28 @@ def list_messages(
     except sqlite3.OperationalError as exc:
         raise _bad_query(exc, filt.q) from exc
     sync, warnings = _sync_block(conn)
-    return S.MessagePage(
-        messages=[_summary(conn, r, since_seq) for r in rows],
-        next_cursor=store.format_cursor(conn, store.next_cursor_of(rows, since_seq, watermark)),
+    page = dict(
+        next_cursor=store.format_cursor(
+            conn, store.next_cursor_of(rows, since_seq, watermark)
+        ),
         has_more=has_more,
         count=len(rows),
         sync=sync,
         warnings=warnings,
+    )
+    if not include_body:
+        return S.MessagePage(messages=[_summary(conn, r, since_seq) for r in rows], **page)
+
+    # docs/consumers.md has documented this parameter since the day it was written, in
+    # prose and in its worked example, and it never existed -- FastAPI drops an unknown
+    # query param without comment, so a consumer following the contract got summaries with
+    # no body, no error, and nothing to indicate which of the two had gone wrong.
+    #
+    # Off by default. MessageSummary having no body field is what stops the poll leaking
+    # one by accident, and that stays the default shape; a caller now opts out of it in
+    # writing.
+    return S.MessageDetailPage(
+        messages=[_detail_of(conn, r, since_seq) for r in rows], **page
     )
 
 
@@ -530,7 +576,42 @@ def get_message(
     if include_body and row["state"] != "deleted":
         detail.body_text = row["body_text"] or ""
         detail.body_html = row["body_html"] or ""
+    if include_headers:
+        detail.headers, detail.headers_error = _headers_of(conn, row)
     return detail
+
+
+def _headers_of(conn, row: sqlite3.Row) -> tuple[Optional[list[list[str]]], Optional[str]]:
+    """Every header, re-parsed from the Maildir file on demand.
+
+    Not stored. A real mailbox's headers are dominated by DKIM/ARC signatures and the
+    Received chain -- kilobytes per message, tens of kilobytes for anything that crossed
+    several relays -- and at mailbox scale that roughly doubles index.db for data nothing
+    queries and that /raw can reconstruct by definition. This is the decision already made
+    for attachments: the bytes stay in the file and are served on demand, so nothing is
+    stored twice and the index stays rebuildable.
+
+    Returned in declaration order WITH duplicates. A dict keeps only the last `Received`,
+    which destroys the delivery path -- which is the most common reason to ask for headers
+    at all.
+
+    A missing or unreadable file is not a failure of the whole request: the caller asked
+    for a message and headers were an extra. But `null` alone would be indistinguishable
+    from "you did not ask for them", so the reason travels beside it.
+    """
+    if row["state"] == "deleted":
+        return None, "bytes_gone"
+    f, path = _live_file(conn, row)
+    if path is None:
+        return None, "bytes_gone"
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return None, "unreadable"
+    parsed = parse_mod.parse(raw)
+    if parsed.message is None:
+        return None, "unparseable"
+    return [[name, value] for name, value in parsed.message.headers], None
 
 
 @router.get("/message", response_model=S.MessageDetail)

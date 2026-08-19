@@ -245,7 +245,23 @@ CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
 
 # Additive only. Same convention as jobtracker/store.py: a newer image upgrades index.db
 # in place, an older one ignores columns it does not know.
-_ADDED_COLUMNS: tuple[tuple[str, str, str], ...] = ()
+#
+# The auth-result columns are NULLABLE with no default on purpose. NULL means the receiving
+# server asserted nothing; 'fail' means it checked and the check failed. A NOT NULL DEFAULT
+# would erase that distinction for every row that predates this migration, and the symptom
+# would be a mailbox where most historical mail looks forged.
+_ADDED_COLUMNS: tuple[tuple[str, str, str], ...] = (
+    ("messages", "bcc_json", "TEXT NOT NULL DEFAULT '[]'"),
+    ("messages", "return_path", "TEXT NOT NULL DEFAULT ''"),
+    ("messages", "delivered_to", "TEXT NOT NULL DEFAULT ''"),
+    ("messages", "auto_submitted", "TEXT NOT NULL DEFAULT ''"),
+    ("messages", "precedence", "TEXT NOT NULL DEFAULT ''"),
+    ("messages", "list_unsubscribe", "TEXT NOT NULL DEFAULT ''"),
+    ("messages", "dkim", "TEXT"),
+    ("messages", "spf", "TEXT"),
+    ("messages", "dmarc", "TEXT"),
+    ("messages", "sent_tz_offset", "INTEGER"),
+)
 
 
 class StoreError(Exception):

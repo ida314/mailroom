@@ -99,3 +99,74 @@ def test_html_only_mail_falls_back_to_stripped_tags():
            b"<html><body><p>Hello <b>there</b></p></body></html>\n")
     m = p.parse(raw).message
     assert "Hello there" in m.body_text
+
+
+def test_an_unasserted_auth_result_is_none_and_not_a_failure():
+    """A server that does not stamp Authentication-Results has not said the message failed
+    DKIM — it has said nothing. Collapsing the two into `fail` would make most of a real
+    mailbox look forged, and any filter built on it would indict the wrong senders."""
+    r = p.parse(SIMPLE)
+    assert r.ok
+    assert r.message.dkim is None
+    assert r.message.spf is None
+    assert r.message.dmarc is None
+
+
+def test_auth_results_are_read_when_the_server_does_assert_them():
+    stamped = SIMPLE.replace(
+        b"Message-ID:",
+        b"Authentication-Results: mx.test; dkim=pass header.d=example.com;\n"
+        b"  spf=fail smtp.mailfrom=example.com; dmarc=pass\n"
+        b"Message-ID:",
+    )
+    m = p.parse(stamped).message
+    assert (m.dkim, m.spf, m.dmarc) == ("pass", "fail", "pass")
+
+
+def test_only_the_first_verdict_per_method_is_taken():
+    """A header can carry several verdicts for one method. The leftmost is the one added by
+    the closest trusted hop; a later one may have been written by a relay upstream of it."""
+    stamped = SIMPLE.replace(
+        b"Message-ID:",
+        b"Authentication-Results: mx.test; dkim=pass; dkim=fail\nMessage-ID:",
+    )
+    assert p.parse(stamped).message.dkim == "pass"
+
+
+def test_the_senders_own_utc_offset_survives_normalisation_to_epoch():
+    """sent_ts is UTC, which throws away the fact that this was sent at 09:12 in the
+    sender's own morning. That is a real signal and nothing else in the row carries it."""
+    assert p.parse(SIMPLE).message.sent_tz_offset == -4 * 3600
+
+
+def test_a_message_with_no_date_has_no_offset_rather_than_a_zero_one():
+    """Zero is a real offset — UTC. Using it to mean "unknown" would make every undated
+    message look like it was sent from Greenwich."""
+    m = p.parse(SIMPLE.replace(b"Date: Mon, 17 Aug 2026 09:12:44 -0400\n", b"")).message
+    assert m.sent_tz_offset is None
+
+
+def test_the_automation_headers_are_captured_verbatim_enough_to_act_on():
+    """The rules engine decides "is this a robot" from these, and no body heuristic beats
+    them. Auto-Submitted carries parameters after a semicolon that are not part of the
+    verdict."""
+    bulk = SIMPLE.replace(
+        b"Message-ID:",
+        b"Auto-Submitted: auto-replied; owner=list\n"
+        b"Precedence: Bulk\n"
+        b"List-Unsubscribe: <https://example.com/u>\n"
+        b"Delivered-To: dylan+receipts@dodds.org\n"
+        b"Return-Path: <bounce@example.com>\n"
+        b"Message-ID:",
+    )
+    m = p.parse(bulk).message
+    assert m.auto_submitted == "auto-replied"
+    assert m.precedence == "bulk"
+    assert m.list_unsubscribe == "<https://example.com/u>"
+    assert m.delivered_to == "dylan+receipts@dodds.org"
+    assert m.return_path == "bounce@example.com"
+
+
+def test_a_message_without_automation_headers_reports_empty_not_a_guess():
+    m = p.parse(SIMPLE).message
+    assert (m.auto_submitted, m.precedence, m.list_unsubscribe) == ("", "", "")

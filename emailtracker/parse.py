@@ -69,8 +69,26 @@ class ParsedMessage:
     to: tuple[tuple[str, str], ...] = ()  # (name, addr)
     cc: tuple[tuple[str, str], ...] = ()
     reply_to: str = ""
+    bcc: tuple[tuple[str, str], ...] = ()  # present on a Sent copy; absent elsewhere
     subject: str = ""
     list_id: str = ""
+
+    # Signals a classifier can act on that no amount of body text answers. Empty means the
+    # sender did not assert it -- never "no", which for auth results is a different claim
+    # entirely and a much more serious one.
+    return_path: str = ""
+    delivered_to: str = ""      # which alias received this, when it differs from To
+    auto_submitted: str = ""    # RFC 3834
+    precedence: str = ""        # bulk | list | junk -- the older spelling of the same idea
+    list_unsubscribe: str = ""
+    # pass | fail | none, from Authentication-Results. None means NOT ASSERTED: a server
+    # that does not stamp the header must not make every message it relays look forged.
+    dkim: Optional[str] = None
+    spf: Optional[str] = None
+    dmarc: Optional[str] = None
+    # The sender's own UTC offset in seconds, which normalising to epoch destroys. "Sent at
+    # 3am their time" is a real signal and it is unrecoverable from sent_ts.
+    sent_tz_offset: Optional[int] = None
     sent_at: str = ""  # the raw Date header. Nothing may sort on this.
     sent_on: Optional[str] = None  # ISO day
     sent_ts: Optional[int] = None  # epoch seconds UTC; the only sortable one
@@ -158,12 +176,14 @@ def parse(raw: bytes) -> ParseResult:
     from_name, from_addr = from_pairs[0] if from_pairs else ("", "")
 
     sent_at = header("Date")
-    sent_on, sent_ts = None, None
+    sent_on, sent_ts, sent_tz_offset = None, None, None
     if sent_at:
         try:
             dt = parsedate_to_datetime(sent_at)
             sent_on = dt.date().isoformat()
             sent_ts = int(dt.timestamp())
+            if dt.utcoffset() is not None:
+                sent_tz_offset = int(dt.utcoffset().total_seconds())
         except (TypeError, ValueError, OverflowError):
             # Admitted anyway, sorted last. See the module docstring.
             pass
@@ -188,6 +208,14 @@ def parse(raw: bytes) -> ParseResult:
             to=addrs("To"),
             cc=addrs("Cc"),
             reply_to=(reply_to_pairs[0][1] if reply_to_pairs else ""),
+            bcc=addrs("Bcc"),
+            return_path=header("Return-Path").strip("<>").lower(),
+            delivered_to=header("Delivered-To").strip("<>").lower(),
+            auto_submitted=header("Auto-Submitted").split(";")[0].strip().lower(),
+            precedence=header("Precedence").lower(),
+            list_unsubscribe=header("List-Unsubscribe"),
+            sent_tz_offset=sent_tz_offset,
+            **_auth_results(header("Authentication-Results")),
             subject=_WS.sub(" ", header("Subject")).strip(),
             list_id=header("List-Id"),
             sent_at=sent_at,
@@ -299,6 +327,32 @@ def leaf_parts(part, prefix: str = "") -> list[tuple[str, object]]:
     for i, sub in enumerate(subs, start=1):
         path = str(i) if not prefix else f"{prefix}.{i}"
         out.extend(leaf_parts(sub, path))
+    return out
+
+
+_AUTH_METHOD = re.compile(
+    r"\b(dkim|spf|dmarc)\s*=\s*([a-z]+)", re.IGNORECASE
+)
+
+
+def _auth_results(raw: str) -> dict[str, Optional[str]]:
+    """DKIM/SPF/DMARC verdicts out of an Authentication-Results header.
+
+    Tri-state, and the third state is the point. `None` means the receiving server did not
+    assert anything -- not that the check failed. Collapsing "not asserted" into "fail"
+    would make every message relayed by a server that does not stamp this header look
+    forged, which is a filter that quietly indicts most of a mailbox.
+
+    Only the first verdict per method is taken. A header may carry several, and the leftmost
+    is the one added by the closest trusted hop.
+    """
+    out: dict[str, Optional[str]] = {"dkim": None, "spf": None, "dmarc": None}
+    if not raw:
+        return out
+    for method, verdict in _AUTH_METHOD.findall(raw):
+        key = method.lower()
+        if out[key] is None:
+            out[key] = verdict.lower()
     return out
 
 

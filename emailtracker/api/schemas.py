@@ -42,9 +42,22 @@ class MessageSummary(BaseModel):
     to: list[Address] = Field(default_factory=list)
     cc: list[Address] = Field(default_factory=list)
     reply_to: str = ""
+    bcc: list[Address] = Field(default_factory=list)
     subject: str = ""
     list_id: str = ""
     is_own_outbound: bool = False
+
+    return_path: str = ""
+    delivered_to: str = ""
+    auto_submitted: str = ""
+    precedence: str = ""
+    list_unsubscribe: str = ""
+    # Tri-state. Null means the receiving server asserted nothing, which is not the same
+    # claim as "fail" and must not be read as one.
+    dkim: Optional[str] = None
+    spf: Optional[str] = None
+    dmarc: Optional[str] = None
+    sent_tz_offset: Optional[int] = None
 
     # The raw Date header, kept verbatim. Do not sort on it; sent_ts is the sortable one,
     # and null there means the header was unparseable — the message is served anyway.
@@ -77,7 +90,11 @@ class MessageSummary(BaseModel):
 class MessageDetail(MessageSummary):
     body_text: str = ""
     body_html: str = ""
+    # In declaration order, with duplicates preserved: a dict would keep only the last
+    # `Received` and lose the delivery path. Null means either "not requested" or "could
+    # not be read", and headers_error is what tells those two apart.
     headers: Optional[list[list[str]]] = None
+    headers_error: Optional[str] = None      # bytes_gone | unreadable | unparseable
 
 
 class FlagChange(BaseModel):
@@ -116,6 +133,18 @@ class MessagePage(BaseModel):
     count: int
     sync: SyncBlock
     warnings: list[Warning_] = Field(default_factory=list)
+
+
+class MessageDetailPage(MessagePage):
+    """The poll with `include_body=true`.
+
+    A separate model rather than a flag on MessagePage, because `messages` is typed there
+    and pydantic enforces that type on the way out: handing MessagePage a list of
+    MessageDetail coerces every one of them back down to MessageSummary and drops the body
+    on the floor. Silently, with a 200. Redeclaring the field is what makes the body
+    actually reach the wire.
+    """
+    messages: list[MessageDetail]
 
 
 class FolderOut(BaseModel):
