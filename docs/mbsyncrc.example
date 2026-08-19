@@ -1,0 +1,71 @@
+# mbsync configuration for email-tracker.
+#
+# PULL ONLY. Writes (seen, tags, archive, move) go straight to IMAP from imapwrite.py,
+# never through this file. That is what makes every destructive setting below unreachable.
+#
+# Copy to a path only the service user can read, fill in the account, and verify by hand
+# (M0) before any timer runs it:
+#
+#     mbsync -c ./mbsyncrc -l hover      # list the server's REAL folder names first
+#     mbsync -c ./mbsyncrc -Dn -V hover  # dry run; confirm no APPEND appears in the log
+#
+# `mbsync -l` matters more than it looks: this host is probably cPanel/Dovecot, where the
+# hierarchy separator is '.' and every folder is a child of INBOX. Guessing produces local
+# directories literally named "INBOX.Sent".
+
+IMAPAccount hover
+Host            mail.example.com
+Port            993
+User            you@example.com
+# Never `Pass`. A literal here ends up in the file, and an env var ends up in
+# `podman inspect`, in crash dumps, and in every child process. `cat`'s argv is a path.
+PassCmd         "cat /run/secrets/imap-password"
+TLSType         IMAPS
+SSLVersions     TLSv1.2 TLSv1.3
+SystemCertificates yes
+PipelineDepth   50
+Timeout         120
+
+IMAPStore hover-remote
+Account         hover
+
+MaildirStore hover-local
+# THE TRAILING SLASH IS LOAD-BEARING. Without it mbsync concatenates the mailbox name
+# directly onto the path and you get /srv/mail/hoverINBOX.
+Path            /srv/mail/hover/
+Inbox           /srv/mail/hover/INBOX
+SubFolders      Verbatim
+# Sync state lives beside the mail rather than in ~/.mbsync, so moving the store cannot
+# orphan it and one backup captures both consistently. The indexer therefore enumerates
+# cur/ and new/ ONLY -- one level higher and it would parse .mbsyncstate as a message.
+SyncState       *
+
+Channel hover
+Far             :hover-remote:
+Near            :hover-local:
+# Drafts churn endlessly: a client rewrites a draft as APPEND-new + delete-old on every
+# save, so each keystroke session becomes a new message with a new synthetic id.
+Patterns        * !Drafts
+
+# Pull only. `Sync All` would add `Push New`, which after any sync-state loss re-uploads
+# the entire mailbox to the server as duplicates.
+Sync            Pull New Flags Delete
+Create          Near
+Remove          None
+Expunge         None
+# Sets each file's mtime to the IMAP INTERNALDATE. Note the consequence: file mtime is
+# then NOT "when we learned about this message", so it can never be a change cursor.
+CopyArrivalDate yes
+
+# ---------------------------------------------------------------------------------------
+# Never set these on this account:
+#
+#   Remove Far | Both     an empty or unmounted local store DELETES IMAP FOLDERS
+#   Create Far | Both     a stray local directory creates a folder on the server
+#   Expunge Far | Both    one T-flag bug becomes irreversible mail loss
+#   Sync All              (i.e. Push New) state loss re-uploads the mailbox as duplicates
+#
+# The chain that arms the first three is four links long and every link is a default:
+# a typo'd path, Python's mailbox.Maildir(create=True) manufacturing an empty store,
+# mbsync seeing zero mailboxes, and Remove propagating that absence upward. email-tracker
+# never constructs mailbox.Maildir at all, and there is a test for it.

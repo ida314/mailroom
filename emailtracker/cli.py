@@ -1,0 +1,185 @@
+"""Command line. One argparse parser, one `cmd_*(args) -> int` per subcommand.
+
+Exit codes carry meaning, the same three job-tracker uses, because the distinction is the
+point of this service:
+
+    0  it ran and the answer is trustworthy. Zero new messages is a healthy Tuesday.
+    1  it could not run: no maildir configured, the path is missing, it is not a Maildir.
+    2  degraded: at least one message could not be read or parsed. A failed read must
+       never contribute to "no new mail today".
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+from typing import Optional
+
+from . import __version__, config, health, index, maildirfs as md, store
+
+EXIT_OK = 0
+EXIT_CANNOT_RUN = 1
+EXIT_DEGRADED = 2
+
+
+def _maildir(args) -> Optional[Path]:
+    return Path(args.maildir).expanduser() if args.maildir else config.MAILDIR
+
+
+def _require_maildir(args) -> Optional[Path]:
+    path = _maildir(args)
+    if path is None:
+        print("no maildir configured; set EMAILTRACKER_MAILDIR or pass --maildir",
+              file=sys.stderr)
+        return None
+    if not md.is_maildir(path):
+        # Not "0 messages". An unmounted volume and an empty inbox are different facts.
+        print(f"not a Maildir: {path}", file=sys.stderr)
+        return None
+    return path
+
+
+def cmd_index(args) -> int:
+    """Scan the Maildir into the index. No server, no mbsync."""
+    path = _require_maildir(args)
+    if path is None:
+        return EXIT_CANNOT_RUN
+
+    conn = store.connect(Path(args.db) if args.db else config.DB_PATH)
+    result = index.scan(conn, path, account=args.account or config.ACCOUNT_ADDRESS)
+
+    print(f"{result.files_seen} file(s) · {result.created} new · "
+          f"{result.updated} changed · {result.deleted} tombstoned")
+    if result.read_errors or result.parse_failures:
+        print(f"  {result.read_errors} unreadable · "
+              f"{result.parse_failures} unparseable", file=sys.stderr)
+    for folder in result.folders_failed:
+        print(f"  folder did not scan cleanly, deletions not swept: {folder}",
+              file=sys.stderr)
+    for folder in result.sweep_halted:
+        print(f"  bulk disappearance in {folder}; refusing to tombstone. "
+              f"Investigate, then run `email-tracker doctor`.", file=sys.stderr)
+
+    if result.folders_failed:
+        return EXIT_CANNOT_RUN
+    return EXIT_DEGRADED if result.degraded else EXIT_OK
+
+
+def cmd_reindex(args) -> int:
+    """Throw the index away and rebuild it from the Maildir.
+
+    Re-mints the epoch, so every consumer gets a 409 and restarts from the beginning.
+    That is the honest outcome and it is why there is no `--preserve-cursors`: keeping the
+    old numbers over renumbered rows would be a way to lie to consumers silently.
+    """
+    path = _require_maildir(args)
+    if path is None:
+        return EXIT_CANNOT_RUN
+
+    db_path = Path(args.db) if args.db else config.DB_PATH
+    conn = store.connect(db_path)
+    count = conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+    if not args.yes:
+        print(f"would discard {count} indexed message(s) and reset every consumer's "
+              f"cursor.\nRe-run with --yes.", file=sys.stderr)
+        return EXIT_CANNOT_RUN
+
+    conn.execute("BEGIN IMMEDIATE")
+    for table in ("attachments", "message_files", "messages_fts", "messages", "folders"):
+        conn.execute(f"DELETE FROM {table}")
+    store.meta_set(conn, "cursor_seq", "0")
+    store.meta_set(conn, "scan_id", "0")
+    epoch = store.new_epoch(conn)
+    conn.execute("COMMIT")
+
+    print(f"index cleared · new epoch {epoch}")
+    return cmd_index(args)
+
+
+def cmd_doctor(args) -> int:
+    """Read-only. Does every indexed file still exist, and is every file indexed?"""
+    path = _require_maildir(args)
+    if path is None:
+        return EXIT_CANNOT_RUN
+
+    conn = store.connect(Path(args.db) if args.db else config.DB_PATH)
+    on_disk: set[tuple[str, str]] = set()
+    for name, folder_path in md.discover_folders(path):
+        for f in md.scan_folder(folder_path, name):
+            on_disk.add((name, f.uniq))
+
+    indexed = {
+        (r["folder"], r["uniq"])
+        for r in conn.execute(
+            "SELECT fo.name AS folder, f.uniq FROM message_files f "
+            "JOIN folders fo ON fo.id = f.folder_id WHERE f.deleted_at IS NULL"
+        )
+    }
+
+    missing = indexed - on_disk
+    unindexed = on_disk - indexed
+    print(f"{len(on_disk)} file(s) on disk · {len(indexed)} indexed")
+    if missing:
+        print(f"  {len(missing)} indexed file(s) no longer on disk", file=sys.stderr)
+    if unindexed:
+        print(f"  {len(unindexed)} file(s) on disk not in the index; run "
+              f"`email-tracker index`", file=sys.stderr)
+
+    state = health.sync_state(conn)
+    print(f"sync: {state.state}"
+          + (f" · {state.age_seconds}s since last success"
+             if state.age_seconds is not None else ""))
+    return EXIT_DEGRADED if (missing or unindexed) else EXIT_OK
+
+
+def cmd_serve(args) -> int:
+    import uvicorn
+
+    from .api.app import create_app
+
+    app = create_app(
+        db_path=Path(args.db) if args.db else None,
+        maildir=_maildir(args),
+        clients_file=Path(args.clients) if args.clients else None,
+    )
+    uvicorn.run(app, host=args.host or config.HOST, port=args.port or config.PORT,
+                access_log=False)  # access logs would record /v1/search?q=
+    return EXIT_OK
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="email-tracker", description=__doc__)
+    parser.add_argument("--version", action="version", version=__version__)
+    parser.add_argument("--db", help="index.db path")
+    parser.add_argument("--maildir", help="Maildir root")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p = sub.add_parser("index", help="scan the Maildir into the index")
+    p.add_argument("--account", help="this account's address, for is_own_outbound")
+    p.set_defaults(func=cmd_index)
+
+    p = sub.add_parser("reindex", help="discard the index and rebuild it")
+    p.add_argument("--account")
+    p.add_argument("--yes", action="store_true")
+    p.set_defaults(func=cmd_reindex)
+
+    p = sub.add_parser("doctor", help="check the index against the Maildir. Read-only.")
+    p.set_defaults(func=cmd_doctor)
+
+    p = sub.add_parser("serve", help="run the HTTP API")
+    p.add_argument("--host")
+    p.add_argument("--port", type=int)
+    p.add_argument("--clients", help="path to clients.json")
+    p.set_defaults(func=cmd_serve)
+
+    return parser
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    args = build_parser().parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
