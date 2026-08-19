@@ -15,7 +15,7 @@ from typing import Annotated, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 
 from .. import config, health, store
-from ..auth import READ, Client
+from ..auth import READ, WRITE, Client
 from . import schemas as S
 from .deps import require_scope
 
@@ -240,6 +240,45 @@ def list_folders(
     )
 
 
+@router.post("/sync", status_code=202)
+def request_sync(
+    request: Request,
+    client: Annotated[Client, Depends(require_scope(WRITE))],
+) -> dict:
+    """Ask for a sync now.
+
+    202 rather than 200: this schedules work, it does not do it. A request arriving while
+    a run is already in flight coalesces onto that run — two consumers noticing staleness
+    at the same moment should not produce two syncs.
+    """
+    syncer = getattr(request.app.state, "syncer", None)
+    if syncer is None:
+        raise HTTPException(503, {
+            "code": "sync_not_configured",
+            "message": "this instance does not run mbsync; it is serving a static index",
+            "detail": {},
+        })
+    run_id, started = syncer.request()
+    if started:
+        return {"started": True, "run_id": None}
+    return {"started": False, "coalesced_onto": run_id}
+
+
+@router.get("/sync/runs")
+def sync_runs(
+    request: Request,
+    client: Annotated[Client, Depends(require_scope(READ))],
+    limit: int = Query(20, ge=1, le=200),
+) -> dict:
+    """Recent runs, verbatim. This is the endpoint you curl at 2am."""
+    conn = _conn(request)
+    rows = conn.execute(
+        "SELECT * FROM sync_runs ORDER BY id DESC LIMIT ?", (limit,)
+    ).fetchall()
+    sync, _ = _sync_block(conn)
+    return {"runs": [dict(r) for r in rows], "sync": sync.model_dump()}
+
+
 @router.get("/status")
 def status(
     request: Request,
@@ -265,7 +304,10 @@ def status(
             "tombstone_count": counts["tombstones"] or 0,
             "unparseable_count": counts["unparseable"] or 0,
         },
-        "maildir": {"path": str(config.MAILDIR) if config.MAILDIR else None},
+        "maildir": {"path": str(request.app.state.maildir)
+                    if request.app.state.maildir else None},
+        "mbsync": {"enabled": getattr(request.app.state, "syncer", None) is not None,
+                   "interval_seconds": config.SYNC_INTERVAL},
         "clients": request.app.state.clients.names,
         "build": {
             "version": request.app.state.version,

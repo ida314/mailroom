@@ -8,14 +8,15 @@ when the API version moves, and must not need a credential to run.
 from __future__ import annotations
 
 import time
+from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Optional
+from typing import AsyncIterator, Optional
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import HTTPException as _HTTPException
 from fastapi.responses import JSONResponse
 
-from .. import __version__, auth, config, health, store
+from .. import __version__, auth, config, health, store, sync as sync_mod
 from . import v1
 
 
@@ -23,8 +24,20 @@ def create_app(
     db_path: Optional[Path] = None,
     maildir: Optional[Path] = None,
     clients_file: Optional[Path] = None,
+    *,
+    run_sync: bool = False,
+    sync_interval: Optional[int] = None,
 ) -> FastAPI:
+    @asynccontextmanager
+    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        if app.state.syncer is not None:
+            app.state.syncer.start(sync_interval)
+        yield
+        if app.state.syncer is not None:
+            app.state.syncer.stop()
+
     app = FastAPI(
+        lifespan=lifespan,
         title="email-tracker",
         version=__version__,
         description="The one service on this box that holds IMAP credentials.",
@@ -41,6 +54,13 @@ def create_app(
     app.state.conn = store.connect(app.state.db_path)
     app.state.clients = auth.load(
         clients_file if clients_file is not None else config.API_TOKENS_FILE
+    )
+
+    # The syncer holds the writer connection and the Maildir lock. When it is absent the
+    # service still serves whatever the index already holds -- and says so, via
+    # sync.state, rather than implying the mailbox is current.
+    app.state.syncer = (
+        sync_mod.Syncer(app.state.db_path, app.state.maildir) if run_sync else None
     )
 
     app.add_exception_handler(_HTTPException, http_exception_handler)

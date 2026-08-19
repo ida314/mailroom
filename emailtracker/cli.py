@@ -16,7 +16,7 @@ import sys
 from pathlib import Path
 from typing import Optional
 
-from . import __version__, config, health, index, maildirfs as md, store
+from . import __version__, config, health, index, maildirfs as md, store, sync as sync_mod
 
 EXIT_OK = 0
 EXIT_CANNOT_RUN = 1
@@ -133,6 +133,24 @@ def cmd_doctor(args) -> int:
     return EXIT_DEGRADED if (missing or unindexed) else EXIT_OK
 
 
+def cmd_sync(args) -> int:
+    """Run mbsync once, then scan. What the daemon does on its timer."""
+    db_path = Path(args.db) if args.db else config.DB_PATH
+    syncer = sync_mod.Syncer(db_path, _maildir(args), account=args.account)
+    outcome = syncer.run_once(trigger="cli")
+
+    print(f"run {outcome.run_id}: {outcome.outcome}"
+          + (f" (mbsync exit {outcome.mbsync_exit})"
+             if outcome.mbsync_exit not in (None, 0) else ""))
+    if outcome.ok:
+        print(f"  {outcome.created} new · {outcome.updated} changed · "
+              f"{outcome.deleted} tombstoned")
+        return EXIT_OK
+    if outcome.error:
+        print(f"  {outcome.error}", file=sys.stderr)
+    return EXIT_CANNOT_RUN if outcome.outcome == "cannot_run" else EXIT_DEGRADED
+
+
 def cmd_serve(args) -> int:
     import uvicorn
 
@@ -142,6 +160,8 @@ def cmd_serve(args) -> int:
         db_path=Path(args.db) if args.db else None,
         maildir=_maildir(args),
         clients_file=Path(args.clients) if args.clients else None,
+        run_sync=not args.no_sync,
+        sync_interval=args.interval,
     )
     uvicorn.run(app, host=args.host or config.HOST, port=args.port or config.PORT,
                 access_log=False)  # access logs would record /v1/search?q=
@@ -167,10 +187,17 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("doctor", help="check the index against the Maildir. Read-only.")
     p.set_defaults(func=cmd_doctor)
 
+    p = sub.add_parser("sync", help="run mbsync once, then scan")
+    p.add_argument("--account", default="")
+    p.set_defaults(func=cmd_sync)
+
     p = sub.add_parser("serve", help="run the HTTP API")
     p.add_argument("--host")
     p.add_argument("--port", type=int)
     p.add_argument("--clients", help="path to clients.json")
+    p.add_argument("--interval", type=int, help="seconds between syncs")
+    p.add_argument("--no-sync", action="store_true",
+                   help="serve the index without running mbsync")
     p.set_defaults(func=cmd_serve)
 
     return parser

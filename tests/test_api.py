@@ -185,3 +185,27 @@ def test_status_reports_the_api_version_and_never_a_token(api):
     assert body["api_versions"] == ["v1"]
     assert body["clients"] == ["dylan-cli", "job-tracker"]
     assert TOKEN not in json.dumps(body)
+
+
+def test_requesting_a_sync_needs_the_write_scope(app):
+    """job-tracker holds read only, and least privilege costs about ten lines here."""
+    reader = TestClient(app, raise_server_exceptions=False)
+    reader.headers["Authorization"] = f"Bearer {TOKEN}"
+    r = reader.post("/v1/sync")
+    assert r.status_code == 403
+    assert r.json()["error"]["code"] == "insufficient_scope"
+
+
+def test_an_instance_that_does_not_run_mbsync_says_so_rather_than_pretending(app):
+    """503 with a reason, not a 202 that schedules nothing."""
+    writer = TestClient(app, raise_server_exceptions=False)
+    writer.headers["Authorization"] = f"Bearer {WRITE_TOKEN}"
+    r = writer.post("/v1/sync")
+    assert r.status_code == 503
+    assert r.json()["error"]["code"] == "sync_not_configured"
+
+
+def test_sync_runs_are_readable(api):
+    body = api.get("/v1/sync/runs").json()
+    assert body["runs"] == []
+    assert body["sync"]["state"] == "never_synced"

@@ -53,6 +53,7 @@ export EMAILTRACKER_DB=/var/lib/email-tracker/index.db
 export EMAILTRACKER_ACCOUNT=you@example.com
 
 email-tracker index      # scan into the index. No server, no mbsync.
+email-tracker sync       # run mbsync once, then scan. What the daemon does on its timer.
 email-tracker doctor     # read-only: does the index match the disk?
 email-tracker reindex --yes   # discard and rebuild. Resets every consumer's cursor.
 email-tracker serve --clients /run/secrets/clients.json
@@ -76,7 +77,13 @@ GET  /v1/status                   sync, index, clients, build
 GET  /v1/folders
 GET  /v1/messages?since=&limit=&folder=&state=      the poll
 GET  /v1/messages/{id}            or /v1/message?id=…  (the proxy-safe twin)
+POST /v1/sync                     ask for a sync now; 202, coalesces onto a run in flight
+GET  /v1/sync/runs                recent runs, verbatim
 ```
+
+`serve` runs mbsync on a timer by default and syncs once at startup, so a restart does not
+wait a whole interval and a broken credential is visible immediately. `--no-sync` serves a
+static index without touching the network.
 
 ### Polling
 
@@ -134,10 +141,10 @@ can destroy real mail on the server and must never be used here.
 
 ## Status
 
-- **M0** mbsync spike against the real server — *not started; do this first*
-- **M1** index + read API + auth — **done**
-- **M2** the daemon owns mbsync (`sync_runs`, `POST /v1/sync`, staleness)
-- **M3** raw, attachments, search, threads
-- **M4** writes via `imapwrite.py` (`PATCH /flags`, `/tags`, `POST /move`)
-- **M5** container, quadlet, OpenTelemetry
-- **M6** `docs/consumers.md` — the migration guide for job-tracker
+- mbsync spike against the real server — *not started; do this first*
+- index + read API + auth — **done**
+- the daemon owns mbsync — **done**
+- raw, attachments, search, threads
+- writes via `imapwrite.py` (`PATCH /flags`, `/tags`, `POST /move`)
+- container, quadlet, OpenTelemetry
+- `docs/consumers.md` — the migration guide for job-tracker
