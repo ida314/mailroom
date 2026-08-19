@@ -18,7 +18,8 @@ from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 
-from .. import annotate, config, health, imapwrite, parse as parse_mod, store
+from .. import (annotate, classifier as classifier_mod, config, health, imapwrite,
+                parse as parse_mod, store)
 from ..auth import ANNOTATE, READ, WRITE, Client
 from . import schemas as S
 from .deps import require_scope
@@ -65,10 +66,8 @@ def _annotations_conn(request: Request):
 
 def _sync_block(conn) -> tuple[S.SyncBlock, list[S.Warning_]]:
     state = health.sync_state(conn)
-    return (
-        S.SyncBlock(**state.as_dict()),
-        [S.Warning_(**w) for w in health.warnings_for(state)],
-    )
+    warnings = health.warnings_for(state) + health.classification_warnings(conn)
+    return S.SyncBlock(**state.as_dict()), [S.Warning_(**w) for w in warnings]
 
 
 def _addresses(raw: str) -> list[S.Address]:
@@ -1057,6 +1056,31 @@ def sync_runs(
     return {"runs": [dict(r) for r in rows], "sync": sync.model_dump()}
 
 
+def _annotation_status(request: Request, conn) -> dict:
+    """Whether the label store is readable, and what is in it.
+
+    `available: false` is the thing a consumer needs, because it is the difference between
+    "you have no receipts" and "we could not open the file that would know".
+    """
+    ann = _annotations_conn(request)
+    if ann is None:
+        return {"available": False}
+    try:
+        drift = annotate.synth_version(ann) != store.meta_get(conn, "synth_version")
+        return {
+            "available": True,
+            "epoch": annotate.epoch(ann),
+            "watermark": int(store.meta_get(conn, "annotation_log_seen", "0")),
+            # A content-derived id changes when SYNTH_VERSION does, which orphans every
+            # annotation on a headerless message -- permanently, and with no error anywhere
+            # unless it is reported here.
+            "synth_version_drift": drift,
+            **annotate.counts(ann),
+        }
+    except sqlite3.Error:
+        return {"available": False}
+
+
 @router.get("/status")
 def status(
     request: Request,
@@ -1086,6 +1110,16 @@ def status(
                     if request.app.state.maildir else None},
         "mbsync": {"enabled": getattr(request.app.state, "syncer", None) is not None,
                    "interval_seconds": config.SYNC_INTERVAL},
+        "classification": {
+            **classifier_mod.queue_stats(conn),
+            # A wedged inference router must never take the mail API out of rotation, so
+            # this is reported and never allowed to affect sync.state or /readyz.
+            "model_stage": (
+                "enabled" if getattr(request.app.state, "classifier", None) is not None
+                and request.app.state.classifier.labeller is not None else "disabled"
+            ),
+        },
+        "annotations": _annotation_status(request, conn),
         "clients": request.app.state.clients.names,
         "writes": {
             "enabled": getattr(request.app.state, "writer", None) is not None,

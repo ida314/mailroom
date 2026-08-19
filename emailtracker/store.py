@@ -19,7 +19,7 @@ import sqlite3
 import threading
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Iterable, Iterator, Optional
 
@@ -208,6 +208,40 @@ CREATE TABLE IF NOT EXISTS pending_writes (
 CREATE INDEX IF NOT EXISTS idx_pending_open ON pending_writes(mid)
     WHERE confirmed_at IS NULL AND reverted_at IS NULL;
 
+-- The classification WORK QUEUE. Derived, and therefore here rather than in the label
+-- store: it can be rebuilt by asking which messages have no judgement, or a judgement from
+-- an older ruleset. The judgements themselves are not derived and live in annotations.db.
+--
+-- A row exists for every message from the moment it is indexed, and that is the point. A
+-- message with NO row would be indistinguishable from one classified as nothing, which is
+-- failure-as-absence in the one subsystem here whose answers are probabilistic.
+CREATE TABLE IF NOT EXISTS classifications (
+    mid             INTEGER PRIMARY KEY REFERENCES messages(mid) ON DELETE CASCADE,
+    email_id        TEXT NOT NULL,
+    -- pending    : indexed, not yet decided. NOT "has no labels".
+    -- settled    : a deterministic rule was final; the model was deliberately not asked.
+    -- classified : the model answered.
+    -- rules_only : no model is configured here. Terminal and honest, and it flips back to
+    --              pending if one is configured later.
+    -- failed     : the model was tried and kept failing. Still visible, still re-runnable,
+    --              counted in /v1/status -- never quietly dropped.
+    -- skipped    : a tombstone, or something that was never mail.
+    status          TEXT NOT NULL DEFAULT 'pending',
+    ruleset_version INTEGER NOT NULL DEFAULT 0,
+    model           TEXT NOT NULL DEFAULT '',
+    prompt_version  TEXT NOT NULL DEFAULT '',
+    -- sha256 of exactly the text sent to the model. A flag change does not move it, so
+    -- flagging a message must not cost a GPU call; a body change does move it.
+    input_hash      TEXT NOT NULL DEFAULT '',
+    attempts        INTEGER NOT NULL DEFAULT 0,
+    last_error      TEXT,
+    next_attempt_at TEXT,
+    enqueued_at     TEXT NOT NULL,
+    decided_at      TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_classifications_queue
+    ON classifications(status, next_attempt_at);
+
 CREATE TABLE IF NOT EXISTS sync_runs (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
     trigger      TEXT NOT NULL,
@@ -304,6 +338,15 @@ class Cursor:
 
 def utcnow() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def plus_seconds(seconds: int) -> str:
+    """An ISO instant `seconds` from now, for scheduling a retry.
+
+    Persisted rather than kept in memory so a restart does not hammer a router that is
+    already struggling — the backoff has to survive the process that computed it.
+    """
+    return (datetime.now(timezone.utc) + timedelta(seconds=seconds)).isoformat()
 
 
 def _open(db_path: Path) -> sqlite3.Connection:

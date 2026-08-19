@@ -30,7 +30,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
-from . import annotate, config, maildirfs as md, parse as parse_mod, store
+from . import (annotate, classify, config, maildirfs as md,
+               parse as parse_mod, store)
 
 
 @dataclass
@@ -570,12 +571,53 @@ def _settle(conn, mid: int, result: ScanResult,
         " WHERE mid = ?",
         (state, deleted_at, reason, fingerprint, ann_hash, seq, store.utcnow(), mid),
     )
+    fresh = conn.execute("SELECT * FROM messages WHERE mid = ?", (mid,)).fetchone()
+    _enqueue_classification(conn, mid, fresh)
+
     if not just_created and state != "deleted":
         result.updated += 1
     if fingerprint != row["state_hash"]:
         # Gated: a label changed, the text did not. Re-tokenising the body for an
         # annotation change would be pure work with no result.
         _reindex_fts(conn, mid)
+
+
+def _enqueue_classification(conn, mid: int, row) -> None:
+    """Put a message in the classification queue, or requeue it if its text changed.
+
+    The scan ENQUEUES; it does not classify. Rule labels are still labels, and labels live
+    in annotations.db, which this pass must never write to -- the whole reason they are in
+    a separate file is that a rebuild of this one must not touch them. So the decision and
+    the writing of it belong to the classifier, and all the scan owes is a row saying the
+    question has not been answered yet.
+
+    The queue key is a hash of what the model would be shown, so a flag change or a folder
+    move costs nothing and a body change requeues. Every message gets a row immediately,
+    because a message with no row would look exactly like one classified as nothing.
+    """
+    # The SAME function the classifier records its answer with. Two spellings of "what did
+    # we decide about" would never agree, and the symptom is a model call on every tick.
+    fingerprint = classify.content_fingerprint(
+        classify.facts_from_row(row, store.attachments_of(conn, mid))
+    )
+
+    existing = conn.execute(
+        "SELECT status, input_hash FROM classifications WHERE mid = ?", (mid,)
+    ).fetchone()
+    if existing is None:
+        conn.execute(
+            "INSERT INTO classifications (mid, email_id, status, enqueued_at)"
+            " VALUES (?,?,'pending',?)",
+            (mid, row["id"], store.utcnow()),
+        )
+        return
+    if existing["input_hash"] and existing["input_hash"] != fingerprint:
+        # The text a decision was made about is no longer the text that is there.
+        conn.execute(
+            "UPDATE classifications SET status = 'pending', attempts = 0,"
+            " next_attempt_at = NULL, enqueued_at = ? WHERE mid = ?",
+            (store.utcnow(), mid),
+        )
 
 
 def _reconcile_writes(conn, result: ScanResult) -> None:

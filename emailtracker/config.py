@@ -74,6 +74,26 @@ STALE_AFTER: int = _int("EMAILTRACKER_STALE_AFTER", SYNC_INTERVAL * 3)
 # it were recent.
 STARTUP_GRACE: int = _int("EMAILTRACKER_STARTUP_GRACE", 120)
 
+# -- classification ----------------------------------------------------------------------
+# `sir` is where classification goes, and it is deliberately NOT a dependency. A message
+# indexed while the model is down is queued, not lost, and every read endpoint works with
+# no inference at all -- the same posture spend-tracker's unit file states for receipts.
+CLASSIFY_ENABLED: bool = os.environ.get("EMAILTRACKER_CLASSIFY", "off").strip() == "on"
+CLASSIFY_MODEL: str = os.environ.get(
+    "EMAILTRACKER_CLASSIFY_MODEL", "nvidia/Qwen3.6-27B-NVFP4"
+).strip()
+# Minutes, not seconds. A request can wait behind a model swap on a shared GPU.
+CLASSIFY_TIMEOUT: float = float(_int("EMAILTRACKER_CLASSIFY_TIMEOUT", 300))
+CLASSIFY_INTERVAL: int = _int("EMAILTRACKER_CLASSIFY_INTERVAL", 60)
+# One model call at a time by construction -- one thread, one call. Parallelism would only
+# queue deeper inside `sir` and can evict a model another service is waiting on.
+CLASSIFY_BATCH: int = _int("EMAILTRACKER_CLASSIFY_BATCH", 20)
+CLASSIFY_MAX_ATTEMPTS: int = _int("EMAILTRACKER_CLASSIFY_MAX_ATTEMPTS", 6)
+CLASSIFY_BACKOFF_MAX: int = _int("EMAILTRACKER_CLASSIFY_BACKOFF_MAX", 900)
+# How long a message may sit pending before /v1/status calls the backlog stale.
+CLASSIFY_STALE_AFTER: int = _int("EMAILTRACKER_CLASSIFY_STALE_AFTER", 3600)
+
+
 HOST: str = os.environ.get("EMAILTRACKER_HOST", "127.0.0.1")
 PORT: int = _int("EMAILTRACKER_PORT", 8088)
 

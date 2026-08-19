@@ -16,7 +16,8 @@ import sys
 from pathlib import Path
 from typing import Optional
 
-from . import __version__, config, health, index, maildirfs as md, store, sync as sync_mod
+from . import (__version__, classifier, classify, config, health, index,
+               maildirfs as md, store, sync as sync_mod)
 
 EXIT_OK = 0
 EXIT_CANNOT_RUN = 1
@@ -86,8 +87,8 @@ def cmd_reindex(args) -> int:
         return EXIT_CANNOT_RUN
 
     conn.execute("BEGIN IMMEDIATE")
-    for table in ("attachments", "message_addresses", "message_files", "messages_fts",
-                  "messages", "folders"):
+    for table in ("attachments", "message_addresses", "classifications",
+                  "message_files", "messages_fts", "messages", "folders"):
         conn.execute(f"DELETE FROM {table}")
     store.meta_set(conn, "cursor_seq", "0")
     store.meta_set(conn, "scan_id", "0")
@@ -101,6 +102,76 @@ def cmd_reindex(args) -> int:
 
     print(f"index cleared · new epoch {epoch}")
     return cmd_index(args)
+
+
+def cmd_classify(args) -> int:
+    """Run the classifier over the queue once, or until it is empty.
+
+    `sir` not being reachable is not a failure of this command. Messages it could not reach
+    stay pending and are reported as such -- exit 2, degraded, the same code `doctor` uses
+    for "serving, but not everything worked".
+    """
+    db_path = Path(args.db) if args.db else config.DB_PATH
+    ann_path = Path(args.annotations) if args.annotations else config.ANNOTATIONS_PATH
+
+    labeller = None
+    if not args.rules_only and config.CLASSIFY_ENABLED:
+        labeller = classifier.SirLabeller()
+
+    worker = classifier.Classifier(db_path, ann_path, labeller=labeller,
+                                   batch=args.limit or 0)
+    totals = classifier.CycleResult()
+    rounds = 1 if args.once else 100
+    for _ in range(rounds):
+        result = worker.run_once()
+        if not result.considered:
+            break
+        for attr in ("considered", "settled", "classified", "failed", "skipped", "changed"):
+            setattr(totals, attr, getattr(totals, attr) + getattr(result, attr))
+        totals.errors.extend(result.errors)
+
+    conn = store.reader(db_path)
+    stats = classifier.queue_stats(conn)
+    print(f"considered {totals.considered} · settled {totals.settled} · "
+          f"classified {totals.classified} · failed {totals.failed} · "
+          f"changed {totals.changed}")
+    print(f"queue: pending {stats['pending']} · failed {stats['failed']} · "
+          f"rules_only {stats['rules_only']}")
+    if labeller is not None:
+        labeller.close()
+    return EXIT_DEGRADED if (totals.failed or stats["failed"]) else EXIT_OK
+
+
+def cmd_reclassify(args) -> int:
+    """Put messages back in the queue so they are decided again.
+
+    Requires --yes for the same reason `reindex` does. A prompt or ruleset change can put
+    tens of thousands of messages through a GPU that other services share, and that should
+    cost a keystroke rather than happening because a constant moved.
+    """
+    db_path = Path(args.db) if args.db else config.DB_PATH
+    conn = store.connect(db_path)
+
+    where, params = "1", []
+    if args.stale:
+        where, params = "ruleset_version != ?", [classify.RULESET_VERSION]
+
+    count = conn.execute(
+        f"SELECT COUNT(*) FROM classifications WHERE {where}", params
+    ).fetchone()[0]
+    if not args.yes:
+        print(f"would requeue {count} message(s) for classification.\nRe-run with --yes.",
+              file=sys.stderr)
+        return EXIT_CANNOT_RUN
+
+    with store.writing(conn):
+        conn.execute(
+            f"UPDATE classifications SET status = 'pending', attempts = 0,"
+            f" next_attempt_at = NULL, enqueued_at = ? WHERE {where}",
+            (store.utcnow(), *params),
+        )
+    print(f"requeued {count} message(s)")
+    return EXIT_OK
 
 
 def cmd_doctor(args) -> int:
@@ -190,6 +261,22 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--account")
     p.add_argument("--yes", action="store_true")
     p.set_defaults(func=cmd_reindex)
+
+    p = sub.add_parser("classify", help="decide what queued messages are")
+    p.add_argument("--once", action="store_true",
+                   help="one batch and stop, rather than draining the queue")
+    p.add_argument("--rules-only", action="store_true",
+                   help="skip the model even if one is configured")
+    p.add_argument("--limit", type=int, default=0, help="messages per batch")
+    p.add_argument("--annotations", help="path to annotations.db")
+    p.set_defaults(func=cmd_classify)
+
+    p = sub.add_parser("reclassify", help="put messages back in the classification queue")
+    p.add_argument("--stale", action="store_true",
+                   help="only those decided by an older ruleset")
+    p.add_argument("--yes", action="store_true")
+    p.add_argument("--annotations", help="path to annotations.db")
+    p.set_defaults(func=cmd_reclassify)
 
     p = sub.add_parser("doctor", help="check the index against the Maildir. Read-only.")
     p.set_defaults(func=cmd_doctor)

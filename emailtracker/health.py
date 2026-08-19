@@ -115,6 +115,41 @@ def warnings_for(state: SyncState, *, stale_after: Optional[int] = None) -> list
     return out
 
 
+def classification_warnings(conn, *, stale_after: Optional[int] = None) -> list[dict]:
+    """What to attach to a list response so an empty `?label=` page can be explained.
+
+    This is the countermeasure that makes label filtering safe to rely on. Without it,
+    "you have no receipts" and "the classifier has been down since Thursday" are the same
+    200, and the consumer has no way to tell which one it received.
+
+    Deliberately separate from `sync.state`: overloading that would make an mbsync failure
+    and a GPU failure indistinguishable, and they need different responses.
+    """
+    from . import classifier as classifier_mod
+
+    stale_after = config.CLASSIFY_STALE_AFTER if stale_after is None else stale_after
+    try:
+        stats = classifier_mod.queue_stats(conn)
+    except sqlite3.Error:
+        return []
+
+    out: list[dict] = []
+    if stats["failed"]:
+        out.append({
+            "code": "classification_failing",
+            "message": "some messages could not be classified; labels may be incomplete",
+            "detail": {"failed": stats["failed"], "last_error": stats["last_error"]},
+        })
+    age = _age(stats["oldest_pending_at"])
+    if stats["pending"] and age is not None and age > stale_after:
+        out.append({
+            "code": "classification_backlog",
+            "message": "messages are waiting to be classified; this is not 'no labels'",
+            "detail": {"pending": stats["pending"], "oldest_pending_age_seconds": age},
+        })
+    return out
+
+
 def readiness(conn: sqlite3.Connection, maildir: Optional[Path],
               *, uptime_seconds: float = 1e9) -> tuple[bool, dict]:
     """(ready, checks). 503 names what failed.

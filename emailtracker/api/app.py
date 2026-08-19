@@ -16,7 +16,8 @@ from fastapi import FastAPI, Request
 from fastapi.exceptions import HTTPException as _HTTPException
 from fastapi.responses import JSONResponse
 
-from .. import __version__, auth, config, health, imapwrite, store, sync as sync_mod
+from .. import (__version__, auth, classifier as classifier_mod, config, health,
+                imapwrite, store, sync as sync_mod)
 from . import v1
 
 
@@ -30,12 +31,18 @@ def create_app(
     writer: Optional[imapwrite.ImapWriter] = None,
     allow_writes: bool = True,
     annotations_path: Optional[Path] = None,
+    run_classifier: bool = False,
+    labeller=None,
 ) -> FastAPI:
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         if app.state.syncer is not None:
             app.state.syncer.start(sync_interval)
+        if app.state.classifier is not None:
+            app.state.classifier.start()
         yield
+        if app.state.classifier is not None:
+            app.state.classifier.stop()
         if app.state.syncer is not None:
             app.state.syncer.stop()
 
@@ -65,6 +72,18 @@ def create_app(
     # The syncer holds the writer connection and the Maildir lock. When it is absent the
     # service still serves whatever the index already holds -- and says so, via
     # sync.state, rather than implying the mailbox is current.
+    # Its own thread and its own connections. `labeller=None` is a working configuration,
+    # not a broken one: the rules still run and the queue reports `rules_only` rather than
+    # claiming a model looked and found nothing.
+    app.state.classifier = None
+    if run_classifier:
+        chosen = labeller
+        if chosen is None and config.CLASSIFY_ENABLED:
+            chosen = classifier_mod.SirLabeller()
+        app.state.classifier = classifier_mod.Classifier(
+            app.state.db_path, app.state.annotations_path, labeller=chosen,
+        )
+
     app.state.syncer = (
         sync_mod.Syncer(app.state.db_path, app.state.maildir,
                         annotations_path=app.state.annotations_path)
