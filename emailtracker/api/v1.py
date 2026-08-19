@@ -163,13 +163,13 @@ def list_messages(
     except store.StoreError as exc:
         raise _cursor_error(exc, conn) from exc
 
-    rows, has_more = store.messages_since(
+    rows, has_more, watermark = store.messages_since(
         conn, since=since_seq, limit=limit, folders=folder or (), state=state
     )
     sync, warnings = _sync_block(conn)
     return S.MessagePage(
         messages=[_summary(conn, r, since_seq) for r in rows],
-        next_cursor=store.format_cursor(conn, store.next_cursor_of(rows, since_seq)),
+        next_cursor=store.format_cursor(conn, store.next_cursor_of(rows, since_seq, watermark)),
         has_more=has_more,
         count=len(rows),
         sync=sync,
@@ -374,7 +374,7 @@ def set_flags(
         conn, row["mid"], folder, "flags",
         add=canonical(body.add), remove=canonical(body.remove), client=client.name,
     )
-    _bump(conn, row["mid"])
+    store.bump(conn, row["mid"])
     return get_message(request, message_id, client)
 
 
@@ -415,16 +415,8 @@ def move_message(
 
     store.record_pending_write(conn, row["mid"], source, "move",
                                destination=body.to, client=client.name)
-    _bump(conn, row["mid"])
+    store.bump(conn, row["mid"])
     return get_message(request, message_id, client)
-
-
-def _bump(conn, mid: int) -> None:
-    """A write changes what a consumer would observe, so it moves in the stream."""
-    conn.execute(
-        "UPDATE messages SET cursor_seq = ?, updated_at = ? WHERE mid = ?",
-        (store.next_seq(conn), store.utcnow(), mid),
-    )
 
 
 @router.get("/messages/{message_id:path}", response_model=S.MessageDetail)

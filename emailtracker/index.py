@@ -487,14 +487,8 @@ def _reconcile_writes(conn, result: ScanResult) -> None:
         else:
             continue
         # The overlay just changed, so the message's observable state did too.
-        _bump(conn, dirty_mid)
-
-
-def _bump(conn, mid: int) -> None:
-    conn.execute(
-        "UPDATE messages SET cursor_seq = ?, updated_at = ? WHERE mid = ?",
-        (store.next_seq(conn), store.utcnow(), mid),
-    )
+        # store.bump is a passthrough here -- scan already owns the transaction.
+        store.bump(conn, dirty_mid)
 
 
 def _reindex_fts(conn, mid: int) -> None:

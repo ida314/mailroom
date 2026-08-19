@@ -17,10 +17,11 @@ from __future__ import annotations
 import secrets
 import sqlite3
 import threading
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterable, Optional
+from typing import Iterable, Iterator, Optional
 
 SCHEMA_VERSION = "1"
 
@@ -289,6 +290,10 @@ def connect(db_path: Path) -> sqlite3.Connection:
     conn.executescript(_SCHEMA)
     _apply_column_migrations(conn)
     _seed_meta(conn)
+    # Seeded once by _seed_meta and then left behind by every subsequent upgrade, which
+    # made the recorded version a claim about the file's birth rather than its shape.
+    # Written after the migrations so it describes what is actually there.
+    meta_set(conn, "schema_version", SCHEMA_VERSION)
     return conn
 
 
@@ -369,6 +374,60 @@ def new_epoch(conn: sqlite3.Connection) -> str:
     return value
 
 
+@contextmanager
+def writing(conn: sqlite3.Connection, *,
+            lock: Optional[threading.Lock] = None) -> Iterator[sqlite3.Connection]:
+    """One write transaction -- and the only place a cursor number may legally be allocated.
+
+    `BEGIN IMMEDIATE`, because `next_seq` is a read followed by a write. Connections here
+    are opened with `isolation_level=None`, so in autocommit those are two transactions and
+    two writers can read the same value and allocate the same number. The symptom is a
+    UNIQUE violation on idx_messages_cursor, under load and nowhere else -- which is why the
+    HTTP write path got away with it for as long as there was only one writer.
+
+    Re-entrant on purpose: if the caller is already in a transaction this is a passthrough,
+    so `index.scan`'s outer BEGIN composes with a `bump` nested inside it instead of
+    fighting it.
+
+    `lock` is the Syncer's. A background writer passes it so its commit queues behind a
+    scan rather than racing one into the busy timeout.
+    """
+    if conn.in_transaction:
+        yield conn                      # someone above us owns the transaction
+        return
+
+    if lock is not None:
+        lock.acquire()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield conn
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+    finally:
+        if lock is not None:
+            lock.release()
+
+
+def bump(conn: sqlite3.Connection, mid: int, *,
+         lock: Optional[threading.Lock] = None) -> int:
+    """Move a message in the cursor stream because something observable about it changed.
+
+    The only way to bump. There were two copies of "allocate a seq and update the row" --
+    one here and one in the API layer -- and two copies is how one of them comes to forget
+    a step that the other remembers.
+    """
+    with writing(conn, lock=lock):
+        seq = next_seq(conn)
+        conn.execute(
+            "UPDATE messages SET cursor_seq = ?, updated_at = ? WHERE mid = ?",
+            (seq, utcnow(), mid),
+        )
+    return seq
+
+
 def next_seq(conn: sqlite3.Connection) -> int:
     """Allocate the next cursor number.
 
@@ -426,8 +485,8 @@ def messages_since(
     limit: int,
     folders: Iterable[str] = (),
     state: str = "all",
-) -> tuple[list[sqlite3.Row], bool]:
-    """(rows, has_more). Ordered by cursor, always.
+) -> tuple[list[sqlite3.Row], bool, int]:
+    """(rows, has_more, watermark). Ordered by cursor, always.
 
     There is deliberately no `order=` parameter on the poll endpoint this serves. A cursor
     stream sorted by anything other than the cursor silently skips messages, because the
@@ -455,23 +514,36 @@ def messages_since(
         where.append("m.state = ?")
         params.append(state)
 
+    # Read BEFORE the page query, and the order is load-bearing. A row committed after
+    # this read gets a number above it, so resuming from it cannot skip that row. Read it
+    # afterwards and a row committed during the query would be stepped over.
+    watermark = max_seq(conn)
+
     params.append(limit + 1)
     rows = conn.execute(
         f"SELECT m.* FROM messages m WHERE {' AND '.join(where)} "
         f"ORDER BY m.cursor_seq LIMIT ?",
         params,
     ).fetchall()
-    return rows[:limit], len(rows) > limit
+    return rows[:limit], len(rows) > limit, watermark
 
 
-def next_cursor_of(rows: list[sqlite3.Row], since: int) -> int:
+def next_cursor_of(rows: list[sqlite3.Row], since: int, watermark: int = 0) -> int:
     """The resume position, taken from the rows actually returned.
 
     Never `MAX(cursor_seq)` of the table: that skips everything between the end of this
-    page and the table maximum, permanently and silently. An empty page returns the
-    request's own `since` unchanged.
+    page and the table maximum, permanently and silently.
+
+    An empty page advances to the watermark instead of standing still. That is safe for the
+    same reason the watermark is read first -- nothing above `since` matched, so there is
+    nothing to step over -- and it is necessary as soon as a filter exists that can reject
+    every row: without it a consumer polling `?label=receipt` with no receipts re-scans the
+    whole tail on every poll and its cursor never moves. `max()` because a caller may hold
+    a position above a watermark this reader has not seen yet.
     """
-    return rows[-1]["cursor_seq"] if rows else since
+    if rows:
+        return rows[-1]["cursor_seq"]
+    return max(since, watermark)
 
 
 # How many completed scans a write may go unconfirmed before it is called reverted. Two,

@@ -111,7 +111,7 @@ def test_a_tombstone_is_delivered_to_pollers(db, maildir):
     scan(db, maildir)
     scan(db, maildir)
 
-    rows, _ = store.messages_since(db, since=cursor, limit=100)
+    rows, _, _wm = store.messages_since(db, since=cursor, limit=100)
     assert [r["id"] for r in rows] == ["id000@example.com"]
     assert rows[0]["state"] == "deleted"
 
@@ -224,7 +224,7 @@ def test_a_reply_indexed_before_its_parent_still_joins_the_thread(db, maildir):
     child = store.message_by_id(db, "reply1@example.com")
     assert child["thread_id"] == "abc123@example.com"
     # The regrouping is a real change, so a poller is told about it.
-    rows, _ = store.messages_since(db, since=cursor, limit=10)
+    rows, _, _wm = store.messages_since(db, since=cursor, limit=10)
     assert "reply1@example.com" in {r["id"] for r in rows}
 
 
@@ -248,5 +248,5 @@ def test_a_created_message_is_labelled_created_and_a_flag_change_updated(db, mai
     p.rename(p.with_name("a,U=1:2,S"))
     r = scan(db, maildir)
     assert (r.created, r.updated) == (0, 1)
-    rows, _ = store.messages_since(db, since=cursor, limit=10)
+    rows, _, _wm = store.messages_since(db, since=cursor, limit=10)
     assert [x["id"] for x in rows] == ["abc123@example.com"]
