@@ -1,0 +1,30 @@
+[project]
+name = "email-tracker"
+version = "0.1.0"
+description = "The one service on this box that holds IMAP credentials."
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn>=0.30",
+    "pydantic>=2.9",
+]
+
+[project.optional-dependencies]
+otel = [
+    "opentelemetry-api>=1.44",
+    "opentelemetry-sdk>=1.44",
+    "opentelemetry-exporter-otlp-proto-http>=1.44",
+]
+
+[project.scripts]
+email-tracker = "emailtracker.cli:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["emailtracker", "emailtracker.api"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

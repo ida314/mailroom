@@ -1,0 +1,18 @@
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+
+# Local state. index.db holds the full text of personal mail.
+data/
+mail/
+*.db
+*.db-wal
+*.db-shm
+
+# Secrets. Never commit.
+clients.json
+imap-password
+mbsyncrc

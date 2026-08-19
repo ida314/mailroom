@@ -1,0 +1,8 @@
+# Pinned exactly for reproducible container builds.
+# Loose ranges live in pyproject.toml; this file is what the image installs.
+fastapi==0.121.2
+uvicorn==0.38.0
+pydantic==2.12.3
+opentelemetry-api==1.44.0
+opentelemetry-sdk==1.44.0
+opentelemetry-exporter-otlp-proto-http==1.44.0
