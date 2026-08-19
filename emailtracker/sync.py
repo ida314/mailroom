@@ -19,6 +19,7 @@ import logging
 import os
 import re
 import signal
+import sqlite3
 import subprocess
 import threading
 import time
@@ -26,7 +27,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
-from . import config, index, maildirfs as md, store
+from . import annotate, config, index, maildirfs as md, store
 
 # What is kept from a failed run. Enough to see an auth failure or a TLS error; not so
 # much that a wall of protocol chatter lands in the database.
@@ -82,8 +83,12 @@ class Syncer:
         timeout: int = 0,
         account: str = "",
         password_file: Optional[Path] = None,
+        annotations_path: Optional[Path] = None,
     ):
         self.db_path = Path(db_path)
+        self.annotations_path = (
+            annotations_path if annotations_path is not None else config.ANNOTATIONS_PATH
+        )
         self.maildir = maildir
         self.mbsync_bin = mbsync_bin or config.MBSYNC_BIN
         self.config_path = config_path if config_path is not None else config.MBSYNC_CONFIG
@@ -103,6 +108,21 @@ class Syncer:
         self._running_id: Optional[int] = None
         self._conns = threading.local()
         self._crashes = 0
+
+    def _annotations(self):
+        """A READ connection onto the label store, or None if it is not there yet.
+
+        None is a legitimate steady state, not an error: an instance that has never
+        labelled anything has no such file, and mail must keep flowing regardless. What it
+        must NOT do is look like "there are no labels" -- index.scan leaves every stored
+        hash alone when this is None, and records that it did.
+        """
+        try:
+            return annotate.reader(self.annotations_path)
+        except annotate.AnnotationsUnavailable:
+            return None
+        except sqlite3.Error:
+            return None
 
     @property
     def conn(self):
@@ -142,7 +162,8 @@ class Syncer:
                                     error=err, mbsync_ms=elapsed_ms)
 
             try:
-                result = index.scan(self.conn, self.maildir, account=self.account)
+                result = index.scan(self.conn, self.maildir, account=self.account,
+                                    ann=self._annotations())
             except Exception as exc:  # noqa: BLE001 — a scan crash is a run outcome
                 return self._finish(run_id, "scan_failed", error=type(exc).__name__,
                                     mbsync_exit=code, mbsync_ms=elapsed_ms)

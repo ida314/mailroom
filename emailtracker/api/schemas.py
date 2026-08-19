@@ -24,6 +24,14 @@ class AttachmentOut(BaseModel):
     size_bytes: int = 0
 
 
+class LabelOut(BaseModel):
+    name: str
+    confidence: Optional[float] = None
+    source: str = "rule"
+    origin: str = ""                     # the rule name, the model tag, or a client name
+    removed_at: Optional[str] = None     # set means it USED to carry this label
+
+
 class Location(BaseModel):
     folder: str
     flags: list[str] = Field(default_factory=list)
@@ -79,7 +87,17 @@ class MessageSummary(BaseModel):
     has_attachments: bool = False
     attachments: list[AttachmentOut] = Field(default_factory=list)
     snippet: str = ""
+
+    # Live labels only, mirroring `flags`. NULL is not the same as []: null means the label
+    # store could not be read, [] means this message genuinely carries no labels. Every
+    # other absence in this API is explicit for the same reason.
+    labels: Optional[list[str]] = None
+    # The full picture including removals, mirroring `locations`. A label with removed_at
+    # set is how a consumer filtering on it learns the message stopped carrying it.
+    annotations: Optional[list[LabelOut]] = None
+
     parse_error: Optional[str] = None
+
     body_truncated: bool = False
     deleted_at: Optional[str] = None
     deleted_reason: Optional[str] = None

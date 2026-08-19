@@ -30,7 +30,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
-from . import config, maildirfs as md, parse as parse_mod, store
+from . import annotate, config, maildirfs as md, parse as parse_mod, store
 
 
 @dataclass
@@ -45,6 +45,10 @@ class ScanResult:
     folders_ok: int = 0
     folders_failed: list[str] = field(default_factory=list)
     sweep_halted: list[str] = field(default_factory=list)
+    # False means the label store could not be read this pass. Not the same as "there are
+    # no labels", and the difference decides whether the fold runs at all.
+    annotations_available: bool = True
+    annotations_folded: int = 0
 
     @property
     def ok(self) -> bool:
@@ -56,8 +60,15 @@ class ScanResult:
 
 
 def scan(conn: sqlite3.Connection, root: Path,
-         account: str = "") -> ScanResult:
-    """One full reconciliation pass. Everything commits together, or nothing does."""
+         account: str = "", *, ann: Optional[sqlite3.Connection] = None) -> ScanResult:
+    """One full reconciliation pass. Everything commits together, or nothing does.
+
+    `ann` is a READ connection onto annotations.db, and it is deliberately not this
+    connection with the file attached: the `BEGIN IMMEDIATE` below would then take the
+    write lock on the label store for the whole scan, and every label write would queue
+    behind a directory walk.
+    """
+
     account = (account or config.ACCOUNT_ADDRESS).lower()
     result = ScanResult()
 
@@ -100,8 +111,14 @@ def scan(conn: sqlite3.Connection, root: Path,
             )
 
         _resolve_threads(conn, dirty)
+
+        ann_seq, ann_fp = _annotation_inputs(conn, ann, dirty, result)
         for mid in dirty:
-            _settle(conn, mid, result)
+            _settle(conn, mid, result, ann_fp)
+
+        if result.annotations_available and ann is not None:
+            store.meta_set(conn, "annotation_log_seen", str(ann_seq))
+            store.meta_set(conn, "annotations_epoch", annotate.epoch(ann))
 
         _reconcile_writes(conn, result)
         _refresh_counts(conn)
@@ -431,7 +448,65 @@ def _sweep(conn, folder_id: int, folder: str, result: ScanResult,
 
 
 # -- settling ---------------------------------------------------------------------------
-def _settle(conn, mid: int, result: ScanResult) -> None:
+def _annotation_inputs(conn, ann, dirty: set[int],
+                       result: ScanResult) -> tuple[int, Optional[dict[str, str]]]:
+    """(watermark to record, {public_id: fingerprint}) -- or (0, None) when unreadable.
+
+    THE ORDERING RULE, and it is the entire crash-safety argument for splitting labels into
+    a second database: **read the log watermark BEFORE reading the fingerprints.**
+
+    In that order, an annotation written between the two reads is folded now and re-read
+    next pass, where the hashes agree and nothing happens. In the reverse order it is
+    folded never: the watermark would already be past it, and the message would sit at a
+    cursor position every consumer had gone by. Silently, and permanently.
+
+    The returned map carries a key for EVERY id in the dirty set, not only the changed
+    ones. A message dirty because its file changed must not have its annotation hash
+    recomputed from an empty dict and quietly cleared, so the absence of a key is made
+    impossible rather than defended against at the call site.
+    """
+    if ann is None:
+        result.annotations_available = False
+        return 0, None
+
+    try:
+        watermark = annotate.max_log_seq(ann)          # first. See above.
+        seen = int(store.meta_get(conn, "annotation_log_seen", "0"))
+        stored_epoch = store.meta_get(conn, "annotations_epoch", "")
+        current_epoch = annotate.epoch(ann)
+
+        # A full sweep when the watermark cannot be trusted:
+        #   - nothing folded yet, or the index was rebuilt (both reset it to 0);
+        #   - the log went backwards, which means annotations.db was restored from backup;
+        #   - the epoch changed, which means the file was replaced underneath us.
+        # Each of those would otherwise leave real annotations permanently unfolded, and
+        # the symptom is a label nobody is ever told about.
+        full = (seen == 0 or seen > watermark or stored_epoch != current_epoch)
+        touched = annotate.annotated_ids(ann) if full else annotate.changed_since(ann, seen)
+
+        wanted: set[str] = set(touched)
+        if touched:
+            marks = ",".join("?" for _ in touched)
+            for r in conn.execute(
+                f"SELECT mid, id FROM messages WHERE id IN ({marks})", list(touched)
+            ):
+                dirty.add(r["mid"])
+        for mid in dirty:
+            row = conn.execute("SELECT id FROM messages WHERE mid = ?", (mid,)).fetchone()
+            if row is not None:
+                wanted.add(row["id"])
+
+        return watermark, annotate.fingerprints(ann, wanted)
+    except (sqlite3.Error, annotate.AnnotationsUnavailable):
+        # Presence may be updated; absence may not be concluded. Same rule as a folder
+        # whose scandir raised -- the hashes are left exactly as stored and the watermark
+        # does not move, so the fold simply happens next pass.
+        result.annotations_available = False
+        return 0, None
+
+
+def _settle(conn, mid: int, result: ScanResult,
+            ann_fp: Optional[dict[str, str]] = None) -> None:
     """Recompute a message's observable state; bump the cursor only if it changed."""
     row = conn.execute("SELECT * FROM messages WHERE mid = ?", (mid,)).fetchone()
     if row is None:
@@ -455,15 +530,24 @@ def _settle(conn, mid: int, result: ScanResult) -> None:
         ).encode()
     ).hexdigest()
 
-    if fingerprint == row["state_hash"]:
+    # None means the label store could not be read, so the stored value stands. Clearing
+    # it instead would bump every annotated message in the mailbox on a pass that learned
+    # nothing about any of them.
+    ann_hash = row["annotation_hash"] if ann_fp is None else ann_fp[row["id"]]
+
+    if fingerprint == row["state_hash"] and ann_hash == row["annotation_hash"]:
         return
+    if ann_hash != row["annotation_hash"]:
+        result.annotations_folded += 1
 
     # A row inserted earlier in this same scan already holds a freshly allocated number,
     # and settling is the other half of creating it rather than a later change. Allocating
     # again would burn two numbers per new message and report every first scan as N new
     # and N changed.
     just_created = (
-        row["state_hash"] == "" and row["cursor_seq"] == row["first_indexed_seq"]
+        row["state_hash"] == ""
+        and row["annotation_hash"] == ""
+        and row["cursor_seq"] == row["first_indexed_seq"]
     )
     seq = row["cursor_seq"] if just_created else store.next_seq(conn)
     deleted_at = row["deleted_at"]
@@ -482,12 +566,16 @@ def _settle(conn, mid: int, result: ScanResult) -> None:
 
     conn.execute(
         "UPDATE messages SET state = ?, deleted_at = ?, deleted_reason = ?,"
-        " state_hash = ?, cursor_seq = ?, updated_at = ? WHERE mid = ?",
-        (state, deleted_at, reason, fingerprint, seq, store.utcnow(), mid),
+        " state_hash = ?, annotation_hash = ?, cursor_seq = ?, updated_at = ?"
+        " WHERE mid = ?",
+        (state, deleted_at, reason, fingerprint, ann_hash, seq, store.utcnow(), mid),
     )
     if not just_created and state != "deleted":
         result.updated += 1
-    _reindex_fts(conn, mid)
+    if fingerprint != row["state_hash"]:
+        # Gated: a label changed, the text did not. Re-tokenising the body for an
+        # annotation change would be pure work with no result.
+        _reindex_fts(conn, mid)
 
 
 def _reconcile_writes(conn, result: ScanResult) -> None:

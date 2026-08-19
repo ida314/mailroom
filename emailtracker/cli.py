@@ -91,6 +91,11 @@ def cmd_reindex(args) -> int:
         conn.execute(f"DELETE FROM {table}")
     store.meta_set(conn, "cursor_seq", "0")
     store.meta_set(conn, "scan_id", "0")
+    # annotations.db is NOT touched -- it is a record, not a cache. But every projection of
+    # it in here just went away with the rows, so the watermark has to go back to zero or
+    # the next scan would trust it against annotations it has not actually folded.
+    store.meta_set(conn, "annotation_log_seen", "0")
+    store.meta_set(conn, "annotations_epoch", "")
     epoch = store.new_epoch(conn)
     conn.execute("COMMIT")
 

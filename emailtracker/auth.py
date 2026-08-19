@@ -28,6 +28,10 @@ from typing import Optional
 
 READ = "read"
 WRITE = "write"
+# Separate from WRITE on purpose. WRITE means "this reaches the mail server" -- flags and
+# moves go out over IMAP. Labelling touches nothing upstream, so a classifier that may
+# label must not thereby be able to move mail.
+ANNOTATE = "annotate"
 
 
 @dataclass(frozen=True)

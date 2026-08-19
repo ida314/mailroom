@@ -18,8 +18,8 @@ from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 
-from .. import config, health, imapwrite, parse as parse_mod, store
-from ..auth import READ, WRITE, Client
+from .. import annotate, config, health, imapwrite, parse as parse_mod, store
+from ..auth import ANNOTATE, READ, WRITE, Client
 from . import schemas as S
 from .deps import require_scope
 
@@ -30,7 +30,37 @@ SNIPPET_CHARS = 300
 
 
 def _conn(request: Request) -> sqlite3.Connection:
-    return store.reader(request.app.state.db_path)
+    return store.reader(request.app.state.db_path,
+                        getattr(request.app.state, "annotations_path", None))
+
+
+def _require_annotations(conn, filt: store.MessageFilter) -> None:
+    """503 rather than an empty page when a label query cannot reach the labels.
+
+    This is the whole design in one branch. `200 []` here reads as "there are no receipts",
+    which is a claim about the mailbox; what actually happened is that a file could not be
+    opened. Every other absence in this service is loud for the same reason, and a label
+    filter is the one place where a silent empty answer would be most convincing and most
+    wrong.
+    """
+    if filt.needs_annotations and not store.has_annotations(conn):
+        raise HTTPException(503, {
+            "code": "annotations_unavailable",
+            "message": "the label store could not be read; this is not 'no matches'",
+            "detail": {},
+        })
+
+
+def _annotations_conn(request: Request):
+    """A read connection onto the label store, or None."""
+    path = getattr(request.app.state, "annotations_path", None)
+    if path is None:
+        return None
+    try:
+        return annotate.reader(path)
+    except (annotate.AnnotationsUnavailable, sqlite3.Error):
+        return None
+
 
 
 def _sync_block(conn) -> tuple[S.SyncBlock, list[S.Warning_]]:
@@ -48,7 +78,27 @@ def _addresses(raw: str) -> list[S.Address]:
         return []
 
 
-def _summary(conn, row: sqlite3.Row, since: int) -> S.MessageSummary:
+def _labels_for(ann, public: str):
+    """(live names, every row) for one message, or (None, None) if there is no store.
+
+    None rather than empty lists. `labels: []` is a statement about the message; `null` is
+    a statement about our ability to answer, and collapsing the two is the failure this
+    whole service is arranged against.
+    """
+    if ann is None:
+        return None, None
+    try:
+        rows = annotate.labels_of(ann, public, live_only=False)
+    except sqlite3.Error:
+        return None, None
+    return (
+        sorted(r["label"] for r in rows if r["removed_at"] is None),
+        [S.LabelOut(name=r["label"], confidence=r["confidence"], source=r["source"],
+                    origin=r["actor"], removed_at=r["removed_at"]) for r in rows],
+    )
+
+
+def _summary(conn, row: sqlite3.Row, since: int, ann=None) -> S.MessageSummary:
     files = store.files_of(conn, row["mid"])
     locations = [
         S.Location(
@@ -62,6 +112,8 @@ def _summary(conn, row: sqlite3.Row, since: int) -> S.MessageSummary:
     flags = sorted(store.overlay_flags(
         {flag for loc in locations if not loc.deleted for flag in loc.flags}, pending
     ))
+
+    labels, annotations = _labels_for(ann, row["id"])
 
     if row["state"] == "deleted":
         change_kind = "deleted"
@@ -115,6 +167,8 @@ def _summary(conn, row: sqlite3.Row, since: int) -> S.MessageSummary:
         # Cut here rather than by FTS5's snippet(): the search index is contentless, and
         # the length is ours to choose either way.
         snippet=(row["body_text"] or "")[:SNIPPET_CHARS],
+        labels=labels,
+        annotations=annotations,
         parse_error=row["parse_error"],
         body_truncated=bool(row["body_truncated"]),
         deleted_at=row["deleted_at"],
@@ -122,11 +176,13 @@ def _summary(conn, row: sqlite3.Row, since: int) -> S.MessageSummary:
     )
 
 
-def _detail_of(conn, row: sqlite3.Row, since: int) -> S.MessageDetail:
+def _detail_of(conn, row: sqlite3.Row, since: int, ann=None) -> S.MessageDetail:
     """A summary plus its body. Headers are deliberately not offered here — they are a
     per-message read of the Maildir, and doing that for a thousand-message page would turn
     one poll into a thousand file reads."""
-    detail = S.MessageDetail(**_summary(conn, row, since).model_dump(by_alias=True))
+    detail = S.MessageDetail(
+        **_summary(conn, row, since, ann).model_dump(by_alias=True)
+    )
     if row["state"] != "deleted":
         detail.body_text = row["body_text"] or ""
         detail.body_html = row["body_html"] or ""
@@ -193,9 +249,22 @@ def _instant(value: Optional[str], field: str) -> Optional[int]:
     return int(parsed.timestamp())
 
 
+def _entity_pairs(values) -> tuple[tuple[str, str], ...]:
+    """`?entity=company:Amazon` -> ('company', 'amazon'). A bare value means any type."""
+    out = []
+    for raw in values or ():
+        kind, sep, value = str(raw).partition(":")
+        if not sep:
+            kind, value = "company", kind
+        value = value.strip().lower()
+        if value:
+            out.append((kind.strip().lower(), value))
+    return tuple(out)
+
+
 def _filter(
     *, folder, state, thread_id, from_, to, domain, from_domain,
-    has_attachment, after, before, undated, q,
+    has_attachment, after, before, undated, q, label=None, entity=None,
 ) -> store.MessageFilter:
     """Every filter parameter, parsed once, for both the poll and search.
 
@@ -203,7 +272,16 @@ def _filter(
     always meant OR, and a second parameter meaning AND would be a trap that returns
     plausible non-empty wrong answers instead of an error.
     """
+
+    """Every filter parameter, parsed once, for both the poll and search.
+
+    Repeated values of one parameter are OR; different parameters are AND. `folder=` has
+    always meant OR, and a second parameter meaning AND would be a trap that returns
+    plausible non-empty wrong answers instead of an error.
+    """
     return store.MessageFilter(
+        labels=tuple(x.strip() for x in (label or ()) if x.strip()),
+        entities=_entity_pairs(entity),
         folders=tuple(folder or ()),
         state=state,
         thread_ids=tuple(thread_id or ()),
@@ -260,6 +338,8 @@ def list_messages(
     has_attachment: Optional[bool] = None,
     after: Optional[str] = None,
     before: Optional[str] = None,
+    label: Annotated[list[str], Query()] = None,
+    entity: Annotated[list[str], Query()] = None,
     undated: str = Query("include", pattern="^(include|exclude|only)$"),
     q: Optional[str] = None,
     include_body: bool = False,
@@ -285,8 +365,10 @@ def list_messages(
     filt = _filter(
         folder=folder, state=state, thread_id=thread_id, from_=from_, to=to,
         domain=domain, from_domain=from_domain, has_attachment=has_attachment,
-        after=after, before=before, undated=undated, q=q,
+        after=after, before=before, undated=undated, q=q, label=label, entity=entity,
     )
+    _require_annotations(conn, filt)
+    ann = _annotations_conn(request)
     try:
         rows, has_more, watermark = store.messages_since(
             conn, since=since_seq, limit=limit, filt=filt
@@ -304,7 +386,7 @@ def list_messages(
         warnings=warnings,
     )
     if not include_body:
-        return S.MessagePage(messages=[_summary(conn, r, since_seq) for r in rows], **page)
+        return S.MessagePage(messages=[_summary(conn, r, since_seq, ann) for r in rows], **page)
 
     # docs/consumers.md has documented this parameter since the day it was written, in
     # prose and in its worked example, and it never existed -- FastAPI drops an unknown
@@ -315,7 +397,7 @@ def list_messages(
     # one by accident, and that stays the default shape; a caller now opts out of it in
     # writing.
     return S.MessageDetailPage(
-        messages=[_detail_of(conn, r, since_seq) for r in rows], **page
+        messages=[_detail_of(conn, r, since_seq, ann) for r in rows], **page
     )
 
 
@@ -471,6 +553,87 @@ def _write_failed(exc: Exception):
     })
 
 
+# Declared BEFORE the /messages/{message_id:path} catch-all below. `:path` matches
+# slashes, so that route would otherwise answer /messages/abc/annotations with
+# message_id="abc/annotations" and a 404 -- a silently wrong answer, not an error.
+@router.get("/messages/{message_id:path}/annotations")
+def get_annotations(
+    request: Request,
+    message_id: str,
+    client: Annotated[Client, Depends(require_scope(READ))],
+) -> dict:
+    conn = _conn(request)
+    row = _lookup(conn, message_id)
+    ann = _annotations_conn(request)
+    if ann is None:
+        raise HTTPException(503, {
+            "code": "annotations_unavailable",
+            "message": "the label store could not be read",
+            "detail": {},
+        })
+    detail = annotate.annotations_of(ann, row["id"])
+    return {
+        "id": row["id"],
+        # `name`, not `label`, so this agrees with the `annotations` field on a message.
+        # Two spellings of one concept is how a consumer comes to handle only one of them.
+        "labels": [
+            {"name": l["label"], "confidence": l["confidence"], "source": l["source"],
+             "origin": l["actor"], "removed_at": l["removed_at"],
+             "added_at": l["added_at"], "updated_at": l["updated_at"]}
+            for l in detail["labels"]
+        ],
+        "entities": [
+            {"type": e["entity_type"], "value": e["value"], "source": e["source"],
+             "confidence": e["confidence"]}
+            for e in detail["entities"]
+        ],
+        "judgement": detail["judgement"],
+    }
+
+
+@router.put("/messages/{message_id:path}/labels/{label}")
+def put_label(
+    request: Request,
+    message_id: str,
+    label: str,
+    client: Annotated[Client, Depends(require_scope(ANNOTATE))],
+    confidence: Optional[float] = None,
+    source: str = Query("manual", pattern="^(manual|rule|llm|import)$"),
+) -> dict:
+    conn = _conn(request)
+    row = _lookup(conn, message_id)
+    ann_conn = _writable_annotations(request)
+    changed = annotate.set_label(ann_conn, row["id"], label, source=source,
+                                 actor=client.name, confidence=confidence)
+    if changed:
+        _fold(request, ann_conn, row["id"])
+    return {"id": row["id"], "label": label, "changed": changed}
+
+
+@router.delete("/messages/{message_id:path}/labels/{label}")
+def delete_label(
+    request: Request,
+    message_id: str,
+    label: str,
+    client: Annotated[Client, Depends(require_scope(ANNOTATE))],
+    source: str = Query("manual", pattern="^(manual|rule|llm|import)$"),
+) -> dict:
+    """Withdraw a label. The row is kept, not deleted.
+
+    A consumer polling `?label=receipt` can only be told about a message its filter still
+    matches, so the row has to survive for the withdrawal to be deliverable at all -- the
+    same reason a tombstoned message_files row keeps its folder.
+    """
+    conn = _conn(request)
+    row = _lookup(conn, message_id)
+    ann_conn = _writable_annotations(request)
+    changed = annotate.remove_label(ann_conn, row["id"], label, source=source,
+                                    actor=client.name)
+    if changed:
+        _fold(request, ann_conn, row["id"])
+    return {"id": row["id"], "label": label, "changed": changed}
+
+
 @router.patch("/messages/{message_id:path}/flags", response_model=S.MessageDetail)
 def set_flags(
     request: Request,
@@ -516,7 +679,7 @@ def set_flags(
         conn, row["mid"], folder, "flags",
         add=canonical(body.add), remove=canonical(body.remove), client=client.name,
     )
-    store.bump(conn, row["mid"])
+    store.bump(store.index_writer(request.app.state.db_path), row["mid"])
     return get_message(request, message_id, client)
 
 
@@ -557,7 +720,7 @@ def move_message(
 
     store.record_pending_write(conn, row["mid"], source, "move",
                                destination=body.to, client=client.name)
-    store.bump(conn, row["mid"])
+    store.bump(store.index_writer(request.app.state.db_path), row["mid"])
     return get_message(request, message_id, client)
 
 
@@ -571,7 +734,8 @@ def get_message(
 ) -> S.MessageDetail:
     conn = _conn(request)
     row = _lookup(conn, message_id)
-    base = _summary(conn, row, since=-1).model_dump(by_alias=True)
+    base = _summary(conn, row, since=-1,
+                    ann=_annotations_conn(request)).model_dump(by_alias=True)
     detail = S.MessageDetail(**base)
     if include_body and row["state"] != "deleted":
         detail.body_text = row["body_text"] or ""
@@ -680,6 +844,8 @@ def search(
     has_attachment: Optional[bool] = None,
     after: Optional[str] = None,
     before: Optional[str] = None,
+    label: Annotated[list[str], Query()] = None,
+    entity: Annotated[list[str], Query()] = None,
     undated: str = Query("include", pattern="^(include|exclude|only)$"),
     since_date: Optional[str] = None,
     until_date: Optional[str] = None,
@@ -706,8 +872,11 @@ def search(
     filt = _filter(
         folder=folder, state=state, thread_id=thread_id, from_=from_, to=to,
         domain=domain, from_domain=from_domain, has_attachment=has_attachment,
-        after=after, before=before, undated=undated, q=q,
+        after=after, before=before, undated=undated, q=q, label=label, entity=entity,
     )
+    _require_annotations(conn, filt)
+    ann = _annotations_conn(request)
+
     try:
         rows, total = store.search_page(
             conn, filt, order=order, limit=limit, offset=offset,
@@ -749,6 +918,82 @@ def get_thread(
         "messages": [_summary(conn, r, since=-1).model_dump(by_alias=True) for r in rows],
         "sync": sync.model_dump(),
     }
+
+
+# -- labels ------------------------------------------------------------------------------
+
+def _writable_annotations(request: Request):
+    """The label store, opened for writing, creating it on first use.
+
+    Its own connection, never the index writer with the file attached: a write here must
+    not queue behind a thirty-second directory walk, and a scan must not be able to hold
+    the label store's write lock while it runs.
+    """
+    path = getattr(request.app.state, "annotations_path", None)
+    if path is None:
+        raise HTTPException(503, {
+            "code": "annotations_unavailable",
+            "message": "no annotation store is configured",
+            "detail": {},
+        })
+    return annotate.connect(Path(path))
+
+
+def _fold(request: Request, ann_conn, public: str) -> None:
+    """Project a label change onto the cursor, so a polling consumer finds out.
+
+    Called AFTER the annotation has committed, and deliberately not inside its
+    transaction: the two databases are both WAL, and SQLite's atomic commit across
+    attached databases does not work in WAL mode, so one transaction spanning them is not
+    available at any price. This ordering makes the crash window cost latency instead of
+    delivery -- if this never runs, the next scan folds the same change from the log and
+    reaches an identical result.
+    """
+    store.fold_annotations(
+        store.index_writer(request.app.state.db_path), ann_conn, [public]
+    )
+
+
+@router.get("/labels")
+def list_labels(
+    request: Request,
+    client: Annotated[Client, Depends(require_scope(READ))],
+) -> dict:
+    """The label vocabulary, with how many messages carry each.
+
+    `removed_count` is reported beside `live_count` because a label that was applied and
+    withdrawn is a different thing from one that never existed, and a consumer deciding
+    what to filter on should be able to see both.
+    """
+    ann = _annotations_conn(request)
+    if ann is None:
+        raise HTTPException(503, {
+            "code": "annotations_unavailable",
+            "message": "the label store could not be read; this is not 'no labels'",
+            "detail": {},
+        })
+    conn = _conn(request)
+    sync, warnings = _sync_block(conn)
+    return {
+        "labels": [
+            {"name": r["label"], "live_count": r["live_count"] or 0,
+             "removed_count": r["removed_count"] or 0}
+            for r in annotate.label_vocabulary(ann)
+        ],
+        "sync": sync.model_dump(),
+        "warnings": [w.model_dump() for w in warnings],
+    }
+
+
+@router.get("/annotations/runs")
+def annotation_runs(
+    request: Request,
+    client: Annotated[Client, Depends(require_scope(READ))],
+    limit: int = Query(20, ge=1, le=200),
+) -> dict:
+    ann = _annotations_conn(request)
+    runs = [] if ann is None else [dict(r) for r in annotate.recent_runs(ann, limit)]
+    return {"runs": runs, "available": ann is not None}
 
 
 @router.get("/folders", response_model=S.FolderList)

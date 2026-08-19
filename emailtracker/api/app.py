@@ -29,6 +29,7 @@ def create_app(
     sync_interval: Optional[int] = None,
     writer: Optional[imapwrite.ImapWriter] = None,
     allow_writes: bool = True,
+    annotations_path: Optional[Path] = None,
 ) -> FastAPI:
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
@@ -51,6 +52,9 @@ def create_app(
     app.state.started_at = time.monotonic()
     app.state.maildir = maildir if maildir is not None else config.MAILDIR
     app.state.db_path = Path(db_path or config.DB_PATH)
+    app.state.annotations_path = Path(
+        annotations_path if annotations_path is not None else config.ANNOTATIONS_PATH
+    )
     # The writer connection: created once, used by the sync worker and by startup. HTTP
     # handlers never touch it — they get their own per-thread reader.
     app.state.conn = store.connect(app.state.db_path)
@@ -62,7 +66,9 @@ def create_app(
     # service still serves whatever the index already holds -- and says so, via
     # sync.state, rather than implying the mailbox is current.
     app.state.syncer = (
-        sync_mod.Syncer(app.state.db_path, app.state.maildir) if run_sync else None
+        sync_mod.Syncer(app.state.db_path, app.state.maildir,
+                        annotations_path=app.state.annotations_path)
+        if run_sync else None
     )
 
     # Writes need a credential, and an instance without one still serves reads rather

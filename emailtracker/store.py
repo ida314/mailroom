@@ -261,6 +261,11 @@ _ADDED_COLUMNS: tuple[tuple[str, str, str], ...] = (
     ("messages", "spf", "TEXT"),
     ("messages", "dmarc", "TEXT"),
     ("messages", "sent_tz_offset", "INTEGER"),
+    # A PROJECTION of annotations.db, kept separate from state_hash rather than folded
+    # into it. If the label store is ever unreadable, one combined hash would compute
+    # differently for every message in the mailbox and re-deliver all of it; two hashes
+    # make "annotation state unknown" a skip instead.
+    ("messages", "annotation_hash", "TEXT NOT NULL DEFAULT ''"),
 )
 
 
@@ -333,8 +338,60 @@ def connect(db_path: Path) -> sqlite3.Connection:
 
 _readers = threading.local()
 
+ANN = "ann"
+_ATTACHED: set[int] = set()
 
-def reader(db_path: Path) -> sqlite3.Connection:
+
+def _deny_annotation_writes(action, arg1, arg2, db_name, trigger):
+    """An authorizer that makes "readers do not write labels" a mechanism, not a comment.
+
+    The label store is ATTACHed to every reader so a single query can filter on it. That
+    also makes it writable through `ann.` by anyone who forgets, from a connection with no
+    transaction discipline and no annotation log. Ten lines here removes the possibility
+    rather than documenting it -- the same taste as the byte-for-byte snapshot that proves
+    maildirfs never writes.
+    """
+    if db_name == ANN and action in (
+        sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE,
+        sqlite3.SQLITE_DROP_TABLE, sqlite3.SQLITE_DROP_INDEX,
+        sqlite3.SQLITE_CREATE_TABLE, sqlite3.SQLITE_CREATE_INDEX,
+        sqlite3.SQLITE_ALTER_TABLE,
+    ):
+        return sqlite3.SQLITE_DENY
+    return sqlite3.SQLITE_OK
+
+
+def attach_annotations(conn: sqlite3.Connection, path: Optional[Path]) -> bool:
+    """ATTACH the label store for the cross-database filter joins, or report that it is not
+    there. Returns False rather than raising: a reader with no label store must still serve
+    every query that does not mention a label.
+
+    Readers only. The writer must NOT attach, because `index.scan` runs inside
+    `BEGIN IMMEDIATE` and that takes the write lock on every attached database -- a
+    thirty-second scan would block every label write for thirty seconds, and start failing
+    them five seconds later when the busy timeout expired.
+    """
+    if path is None or not Path(path).exists():
+        return False
+    try:
+        conn.execute(f"ATTACH DATABASE ? AS {ANN}", (str(path),))
+        conn.execute(f"SELECT 1 FROM {ANN}.message_labels LIMIT 1")
+    except sqlite3.Error:
+        try:
+            conn.execute(f"DETACH DATABASE {ANN}")
+        except sqlite3.Error:
+            pass
+        return False
+    conn.set_authorizer(_deny_annotation_writes)
+    _ATTACHED.add(id(conn))
+    return True
+
+
+def has_annotations(conn: sqlite3.Connection) -> bool:
+    return id(conn) in _ATTACHED
+
+
+def reader(db_path: Path, annotations_path: Optional[Path] = None) -> sqlite3.Connection:
     """A read connection belonging to the calling thread.
 
     SQLite objects are bound to the thread that created them, and the HTTP layer runs its
@@ -346,11 +403,28 @@ def reader(db_path: Path) -> sqlite3.Connection:
     cache = getattr(_readers, "conns", None)
     if cache is None:
         cache = _readers.conns = {}
-    key = str(db_path)
+    key = (str(db_path), str(annotations_path or ""))
     conn = cache.get(key)
     if conn is None:
         conn = cache[key] = _open(db_path)
+        attach_annotations(conn, annotations_path)
     return conn
+
+
+def index_writer(db_path: Path) -> sqlite3.Connection:
+    """A per-thread connection for short index writes, with NOTHING attached.
+
+    Two reasons it is not `reader(db_path, annotations_path)` and not `app.state.conn`:
+
+    - `app.state.conn` is created on the main thread, and SQLite objects belong to the
+      thread that made them. HTTP handlers run in a threadpool, so using it there is a
+      hard error -- which is why the read path already opens per-thread connections.
+    - a reader has the label store ATTACHed so one query can span both files, and
+      `BEGIN IMMEDIATE` takes the write lock on *every* attached database. Bumping a
+      cursor through one would briefly lock the label store for no reason, and the
+      classifier writing at that moment would queue behind an unrelated UPDATE.
+    """
+    return reader(db_path)
 
 
 def _apply_column_migrations(conn: sqlite3.Connection) -> None:
@@ -370,7 +444,14 @@ def _seed_meta(conn: sqlite3.Connection) -> None:
         "tombstone_floor": str(DEFAULT_TOMBSTONE_FLOOR),
         "synth_version": str(parse_mod.SYNTH_VERSION),
         "scan_id": "0",
+        # How far into annotations.db's log this index has folded, and which incarnation of
+        # that file the number refers to. Both are reset by `reindex`, which forces the
+        # next scan to re-fold everything rather than trust a watermark against rows that
+        # no longer exist.
+        "annotation_log_seen": "0",
+        "annotations_epoch": "",
     }
+
     for key, value in defaults.items():
         conn.execute(
             "INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING",
@@ -556,11 +637,24 @@ class MessageFilter:
     to_addrs: tuple[str, ...] = ()
     domains: tuple[str, ...] = ()
     from_domains: tuple[str, ...] = ()
+    labels: tuple[str, ...] = ()
+    entities: tuple[tuple[str, str], ...] = ()      # (entity_type, value)
     has_attachment: Optional[bool] = None
     after_ts: Optional[int] = None
     before_ts: Optional[int] = None
     undated: str = "include"
     q: str = ""
+
+    @property
+    def needs_annotations(self) -> bool:
+        """Whether answering this query requires the label store.
+
+        The caller checks it before running, because a query that mentions a label and
+        cannot reach the labels must be an error. Answering `200 []` would assert "there
+        are no receipts", which is a claim nobody is in a position to make with the
+        database shut.
+        """
+        return bool(self.labels or self.entities)
 
     @classmethod
     def of(cls, folders: Iterable[str] = (), state: str = "all", **kw) -> "MessageFilter":
@@ -626,6 +720,29 @@ def build_where(f: MessageFilter) -> tuple[list[str], list[object]]:
             f"       AND ma.role = 'from' AND {_in_clause('ma.domain', f.from_domains)})"
         )
         params.extend(f.from_domains)
+
+    if f.labels:
+        # Removed labels are matched too, and that is the point rather than an oversight.
+        # A consumer subscribed to `?label=receipt` has to learn when a message stops being
+        # one, and the only message it can be told about is one the filter still matches --
+        # exactly why the folder clause above matches tombstoned file rows. The response
+        # carries the removal, so "still matching" and "still labelled" stay distinct.
+        where.append(
+            f"EXISTS (SELECT 1 FROM {ANN}.message_labels al WHERE al.message_id = m.id"
+            f"        AND {_in_clause('al.label', f.labels)})"
+        )
+        params.extend(f.labels)
+
+    if f.entities:
+        pairs = " OR ".join(
+            "(ae.entity_type = ? AND ae.value = ?)" for _ in f.entities
+        )
+        where.append(
+            f"EXISTS (SELECT 1 FROM {ANN}.message_entities ae WHERE ae.message_id = m.id"
+            f"        AND ae.removed_at IS NULL AND ({pairs}))"
+        )
+        for kind, value in f.entities:
+            params.extend((kind, value))
 
     if f.has_attachment is True:
         where.append(_ATTACHMENT_PREDICATE)
@@ -707,6 +824,53 @@ def search_page(conn: sqlite3.Connection, filt: MessageFilter, *, order: str,
     ).fetchall()
     return rows, total
 
+
+
+def fold_annotations(conn: sqlite3.Connection, ann_conn: sqlite3.Connection,
+                     message_ids: Iterable[str], *,
+                     lock: Optional[threading.Lock] = None) -> int:
+    """Re-project named messages' annotation state and bump the ones that changed.
+
+    The fast path. Without it a label written now would not move its message in the cursor
+    stream until the next scan, which on the default interval is five minutes -- and would
+    not move it at all while mbsync is failing, so a classification would become invisible
+    because IMAP was down.
+
+    Called AFTER the annotations.db transaction commits, never before and never inside it.
+    That ordering is what makes the crash window cost latency instead of delivery: if this
+    never runs, the next scan folds the same change from the log and reaches the identical
+    result.
+
+    Deliberately does NOT advance the watermark. This is a spot fix, not a full pass; the
+    scan re-checks these messages later, finds the hashes already equal, and does nothing.
+    Idempotent in the safe direction, which is the only direction that matters here.
+    """
+    from . import annotate
+
+    ids = [i for i in message_ids if i]
+    if not ids:
+        return 0
+
+    fingerprints = annotate.fingerprints(ann_conn, ids)
+    bumped = 0
+    with writing(conn, lock=lock):
+        for public in ids:
+            row = conn.execute(
+                "SELECT mid, annotation_hash FROM messages WHERE id = ?", (public,)
+            ).fetchone()
+            # No row is not an error: a label may be written for a message this index has
+            # not seen yet, or has rebuilt away. The annotation keeps waiting for it.
+            if row is None or row["annotation_hash"] == fingerprints.get(public, ""):
+                continue
+            seq = next_seq(conn)
+            now = utcnow()
+            conn.execute(
+                "UPDATE messages SET annotation_hash = ?, cursor_seq = ?, updated_at = ?"
+                " WHERE mid = ?",
+                (fingerprints.get(public, ""), seq, now, row["mid"]),
+            )
+            bumped += 1
+    return bumped
 
 
 def messages_since(
