@@ -30,7 +30,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
-from . import (annotate, classify, config, maildirfs as md,
+from . import (annotate, classify, config, events, maildirfs as md,
                parse as parse_mod, store)
 
 
@@ -573,6 +573,20 @@ def _settle(conn, mid: int, result: ScanResult,
     )
     fresh = conn.execute("SELECT * FROM messages WHERE mid = ?", (mid,)).fetchone()
     _enqueue_classification(conn, mid, fresh)
+
+    # Inside the scan's transaction, so an event cannot outlive a scan that rolled back.
+    # A deletion is `updated` carrying state:"deleted" -- there is no email.deleted, for
+    # the same reason a tombstone is a 200 and not a 404.
+    events.append(
+        conn,
+        type=events.RECEIVED if just_created else events.UPDATED,
+        mid=mid, email_id=row["id"], cursor_seq=seq, epoch=store.epoch(conn),
+        occurred_at=store.utcnow(),
+        payload={"state": state,
+                 "change_kind": "created" if just_created
+                 else ("deleted" if state == "deleted" else "updated")},
+    )
+
 
     if not just_created and state != "deleted":
         result.updated += 1

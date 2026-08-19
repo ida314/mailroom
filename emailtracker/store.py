@@ -242,6 +242,59 @@ CREATE TABLE IF NOT EXISTS classifications (
 CREATE INDEX IF NOT EXISTS idx_classifications_queue
     ON classifications(status, next_attempt_at);
 
+-- The event log of record. Every row is appended in the SAME transaction that allocated
+-- the cursor number it carries, which makes "an event exists for a change that rolled
+-- back" unrepresentable rather than merely unlikely.
+--
+-- An OUTBOX, not a queue: `id` is a dense monotonic offset, subscribers hold a position in
+-- it, and nothing is deleted on delivery. A broker added later reads this same table with
+-- the same offsets, which is what makes it a swap rather than a migration.
+CREATE TABLE IF NOT EXISTS events (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    -- Public and derived: sha256(epoch:cursor_seq:type). A consumer that receives the same
+    -- change over a webhook AND over the poll can tell it is one change, not two.
+    event_id     TEXT NOT NULL UNIQUE,
+    type         TEXT NOT NULL,   -- email.received | email.updated | email.classified
+    occurred_at  TEXT NOT NULL,
+    cursor_seq   INTEGER NOT NULL,
+    mid          INTEGER NOT NULL REFERENCES messages(mid) ON DELETE CASCADE,
+    email_id     TEXT NOT NULL,
+    payload_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_events_mid  ON events(mid, id);
+CREATE INDEX IF NOT EXISTS idx_events_type ON events(type, id);
+
+-- One row per configured subscriber. The NAME is the join key to clients.json: the
+-- endpoint is CONFIGURATION and lives in the file, the offset is STATE and lives here --
+-- so editing a URL does not reset a position and a restart does not replay a day of mail.
+CREATE TABLE IF NOT EXISTS subscriptions (
+    name              TEXT PRIMARY KEY,
+    -- Where a new subscriber started. Recorded so "everything before this was never
+    -- offered to you" is a stated fact rather than a silent gap.
+    started_at_event  INTEGER NOT NULL DEFAULT 0,
+    last_event_id     INTEGER NOT NULL DEFAULT 0,
+    last_attempt_at   TEXT,
+    last_success_at   TEXT,
+    consecutive_failures INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at   TEXT,
+    last_error        TEXT,
+    created_at        TEXT NOT NULL
+);
+
+-- An event a subscriber will never receive. Only ever a PERMANENT failure -- a 4xx, or a
+-- redirect. A transient failure blocks the stream and retries instead, because dropping a
+-- mail notification to keep a queue moving is the wrong trade in this service.
+CREATE TABLE IF NOT EXISTS dead_letters (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    subscriber TEXT NOT NULL,
+    event_id   INTEGER NOT NULL,
+    failed_at  TEXT NOT NULL,
+    attempts   INTEGER NOT NULL,
+    status     INTEGER,
+    last_error TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_dead_sub ON dead_letters(subscriber, id);
+
 CREATE TABLE IF NOT EXISTS sync_runs (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
     trigger      TEXT NOT NULL,
@@ -570,19 +623,34 @@ def writing(conn: sqlite3.Connection, *,
 
 
 def bump(conn: sqlite3.Connection, mid: int, *,
+         event_type: str = "email.updated", change_kind: str = "updated",
          lock: Optional[threading.Lock] = None) -> int:
-    """Move a message in the cursor stream because something observable about it changed.
+    """Move a message in the cursor stream AND log the event, in one transaction.
 
     The only way to bump. There were two copies of "allocate a seq and update the row" --
     one here and one in the API layer -- and two copies is how one of them comes to forget
-    a step that the other remembers.
+    a step the other remembers. Logging the event here rather than at each call site is the
+    same argument one level up: an event missing for a change that happened is exactly as
+    silent as an empty page for a consumer that is behind.
     """
+    from . import events as events_mod
+
     with writing(conn, lock=lock):
         seq = next_seq(conn)
+        now = utcnow()
         conn.execute(
             "UPDATE messages SET cursor_seq = ?, updated_at = ? WHERE mid = ?",
-            (seq, utcnow(), mid),
+            (seq, now, mid),
         )
+        row = conn.execute(
+            "SELECT id, state FROM messages WHERE mid = ?", (mid,)
+        ).fetchone()
+        if row is not None:
+            events_mod.append(
+                conn, type=event_type, mid=mid, email_id=row["id"], cursor_seq=seq,
+                epoch=epoch(conn), occurred_at=now,
+                payload={"state": row["state"], "change_kind": change_kind},
+            )
     return seq
 
 
@@ -889,6 +957,7 @@ def fold_annotations(conn: sqlite3.Connection, ann_conn: sqlite3.Connection,
     Idempotent in the safe direction, which is the only direction that matters here.
     """
     from . import annotate
+    from . import events as events_mod
 
     ids = [i for i in message_ids if i]
     if not ids:
@@ -911,6 +980,21 @@ def fold_annotations(conn: sqlite3.Connection, ann_conn: sqlite3.Connection,
                 "UPDATE messages SET annotation_hash = ?, cursor_seq = ?, updated_at = ?"
                 " WHERE mid = ?",
                 (fingerprints.get(public, ""), seq, now, row["mid"]),
+            )
+            state = conn.execute(
+                "SELECT state FROM messages WHERE mid = ?", (row["mid"],)
+            ).fetchone()["state"]
+            events_mod.append(
+                conn, type=events_mod.CLASSIFIED, mid=row["mid"], email_id=public,
+                cursor_seq=seq, epoch=epoch(conn), occurred_at=now,
+                payload={
+                    "state": state, "change_kind": "updated",
+                    # Live labels only. The removal is visible in the message itself; an
+                    # event is a notification, not a data transfer.
+                    "labels": sorted(
+                        r["label"] for r in annotate.labels_of(ann_conn, public)
+                    ),
+                },
             )
             bumped += 1
     return bumped

@@ -87,8 +87,12 @@ def cmd_reindex(args) -> int:
         return EXIT_CANNOT_RUN
 
     conn.execute("BEGIN IMMEDIATE")
-    for table in ("attachments", "message_addresses", "classifications",
-                  "message_files", "messages_fts", "messages", "folders"):
+    # events and subscriber offsets go too: the epoch is re-minted below, so every
+    # consumer resyncs anyway, and a delivery buffer for a cursor space that no
+    # longer exists is worse than none.
+    for table in ("attachments", "message_addresses", "classifications", "events",
+                  "subscriptions", "dead_letters", "message_files", "messages_fts",
+                  "messages", "folders"):
         conn.execute(f"DELETE FROM {table}")
     store.meta_set(conn, "cursor_seq", "0")
     store.meta_set(conn, "scan_id", "0")

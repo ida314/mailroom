@@ -17,7 +17,7 @@ from fastapi.exceptions import HTTPException as _HTTPException
 from fastapi.responses import JSONResponse
 
 from .. import (__version__, auth, classifier as classifier_mod, config, health,
-                imapwrite, store, sync as sync_mod)
+                imapwrite, publish, store, sync as sync_mod)
 from . import v1
 
 
@@ -33,6 +33,8 @@ def create_app(
     annotations_path: Optional[Path] = None,
     run_classifier: bool = False,
     labeller=None,
+    run_dispatcher: bool = False,
+    publishers=None,
 ) -> FastAPI:
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
@@ -40,7 +42,11 @@ def create_app(
             app.state.syncer.start(sync_interval)
         if app.state.classifier is not None:
             app.state.classifier.start()
+        if app.state.dispatcher is not None:
+            app.state.dispatcher.start()
         yield
+        if app.state.dispatcher is not None:
+            app.state.dispatcher.stop()
         if app.state.classifier is not None:
             app.state.classifier.stop()
         if app.state.syncer is not None:
@@ -83,6 +89,18 @@ def create_app(
         app.state.classifier = classifier_mod.Classifier(
             app.state.db_path, app.state.annotations_path, labeller=chosen,
         )
+
+    # Webhooks are an optimisation on a contract that already works without them: a
+    # subscriber that is down, or absent entirely, costs latency and never delivery.
+    subscribers = auth.subscribers(app.state.clients)
+    app.state.dispatcher = None
+    if run_dispatcher and subscribers:
+        app.state.dispatcher = publish.Dispatcher(
+            app.state.db_path, subscribers, publishers or (),
+            annotations_path=app.state.annotations_path,
+        )
+    if app.state.classifier is not None and app.state.dispatcher is not None:
+        app.state.classifier.on_change = app.state.dispatcher.nudge
 
     app.state.syncer = (
         sync_mod.Syncer(app.state.db_path, app.state.maildir,

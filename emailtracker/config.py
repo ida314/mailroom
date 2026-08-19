@@ -93,6 +93,14 @@ CLASSIFY_BACKOFF_MAX: int = _int("EMAILTRACKER_CLASSIFY_BACKOFF_MAX", 900)
 # How long a message may sit pending before /v1/status calls the backlog stale.
 CLASSIFY_STALE_AFTER: int = _int("EMAILTRACKER_CLASSIFY_STALE_AFTER", 3600)
 
+# -- event delivery ------------------------------------------------------------------------
+# Where events may be POSTed. Loopback plus the tailnet's CGNAT range by default; anything
+# else has to be named. These are outbound requests from the process holding the IMAP
+# credential, so the destination is a security decision, not a convenience.
+WEBHOOK_NETWORKS: str = os.environ.get("EMAILTRACKER_WEBHOOK_NETWORKS", "").strip()
+WEBHOOK_INTERVAL: int = _int("EMAILTRACKER_WEBHOOK_INTERVAL", 15)
+WEBHOOK_BATCH: int = _int("EMAILTRACKER_WEBHOOK_BATCH", 50)
+WEBHOOK_BACKOFF_MAX: int = _int("EMAILTRACKER_WEBHOOK_BACKOFF_MAX", 300)
 
 HOST: str = os.environ.get("EMAILTRACKER_HOST", "127.0.0.1")
 PORT: int = _int("EMAILTRACKER_PORT", 8088)

@@ -18,8 +18,8 @@ from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 
-from .. import (annotate, classifier as classifier_mod, config, health, imapwrite,
-                parse as parse_mod, store)
+from .. import (annotate, classifier as classifier_mod, config, events as events_mod,
+                health, imapwrite, parse as parse_mod, publish, store)
 from ..auth import ANNOTATE, READ, WRITE, Client
 from . import schemas as S
 from .deps import require_scope
@@ -993,6 +993,60 @@ def annotation_runs(
     ann = _annotations_conn(request)
     runs = [] if ann is None else [dict(r) for r in annotate.recent_runs(ann, limit)]
     return {"runs": runs, "available": ann is not None}
+
+
+# -- events --------------------------------------------------------------------------------
+
+@router.get("/events")
+def list_events(
+    request: Request,
+    client: Annotated[Client, Depends(require_scope(READ))],
+    since: int = Query(0, ge=0),
+    limit: int = Query(100, ge=1, le=MAX_LIMIT),
+    type: Annotated[list[str], Query()] = None,
+) -> dict:
+    """The outbox as a stream, and the reason a broker is an optimisation rather than a
+    requirement: a consumer can get every event here without one.
+
+    `since` is a plain offset, not a cursor token — the event log is append-only and never
+    renumbered, so it needs no epoch. Note that this is a different sequence from the
+    message cursor and the two must not be mixed.
+    """
+    conn = _conn(request)
+    types = tuple(t for t in (type or ()) if t in events_mod.TYPES)
+    rows = events_mod.after(conn, since, limit, types=types)
+    head = events_mod.max_id(conn)
+    sync, warnings = _sync_block(conn)
+    return {
+        "events": [publish.payload_of(r) for r in rows],
+        # From the rows returned when there are any, and only from the head when there are
+        # not -- the same rule the message cursor follows, for the same reason.
+        "next_since": rows[-1]["id"] if rows else max(since, head),
+        "has_more": bool(rows) and rows[-1]["id"] < head,
+        "sync": sync.model_dump(),
+        "warnings": [w.model_dump() for w in warnings],
+    }
+
+
+@router.get("/subscriptions")
+def list_subscriptions(
+    request: Request,
+    client: Annotated[Client, Depends(require_scope(READ))],
+) -> dict:
+    """Per-subscriber lag and health."""
+    conn = _conn(request)
+    names = None
+    dispatcher = getattr(request.app.state, "dispatcher", None)
+    return {
+        "subscriptions": publish.subscription_status(conn, names),
+        "delivery_enabled": dispatcher is not None,
+        # What advancing an offset MEANS for each publisher, so `lag: 0` is never read as
+        # "delivered" when it means "handed to a broker that has delivered nothing".
+        "publishers": [
+            {"name": p.name, "schemes": list(p.schemes), "durable": p.durable}
+            for p in (dispatcher.publishers if dispatcher else [])
+        ],
+    }
 
 
 @router.get("/folders", response_model=S.FolderList)

@@ -3,6 +3,12 @@
 fastapi==0.121.2
 uvicorn==0.38.0
 pydantic==2.12.3
+# Outbound webhook delivery. Not really a new dependency: sir-client declares httpx as
+# its only one, so the classifier pulls it in regardless. Chosen over urllib.request for
+# two reasons that matter here -- urllib follows redirects by default (disabling that means
+# hand-rolling SSRF plumbing), and its single coarse timeout lets a subscriber that accepts
+# a connection and then hangs pin the dispatcher thread.
+httpx==0.28.1
 opentelemetry-api==1.44.0
 opentelemetry-sdk==1.44.0
 opentelemetry-exporter-otlp-proto-http==1.44.0

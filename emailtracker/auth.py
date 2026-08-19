@@ -38,6 +38,9 @@ ANNOTATE = "annotate"
 class Client:
     name: str
     scopes: frozenset[str]
+    # Where to push events for this client, if it wants them. None means poll-only, which
+    # is the default and remains the guaranteed path.
+    deliver: Optional["object"] = None
 
     def may(self, scope: str) -> bool:
         return scope in self.scopes
@@ -64,6 +67,10 @@ class Registry:
         return sorted(self._clients)
 
     @property
+    def clients(self) -> list[Client]:
+        return [self._clients[n] for n in sorted(self._clients)]
+
+    @property
     def empty(self) -> bool:
         return not self._clients
 
@@ -80,6 +87,57 @@ class Registry:
         if matched is None:
             raise AuthError("unknown token")
         return self._clients[matched]
+
+
+def _subscriber(name: str, spec):
+    """Validate a `deliver` block at load, or refuse to start.
+
+    A bad webhook destination should fail at boot where it is visible, not at the first
+    event. Same argument this module already makes for the token file: a configuration
+    mistake that surfaces later surfaces as silence.
+    """
+    if not spec:
+        return None
+    from . import events as events_mod, publish
+
+    url = str(spec.get("url", "")).strip()
+    if not url:
+        raise AuthError(f"client {name} has a deliver block with no url")
+    try:
+        publish.check_url(url)
+    except publish.UrlNotPermitted as exc:
+        raise AuthError(f"client {name} delivers to a URL that is not permitted: {exc}") from exc
+
+    wanted = frozenset(str(e) for e in spec.get("events", events_mod.TYPES))
+    unknown = wanted - set(events_mod.TYPES)
+    if unknown:
+        raise AuthError(f"client {name} subscribes to unknown events: {sorted(unknown)}")
+
+    secret_file = spec.get("secret_file")
+    if not secret_file:
+        raise AuthError(f"client {name} has a deliver block with no secret_file")
+    secret_path = Path(str(secret_file))
+    if not secret_path.exists():
+        raise AuthError(f"client {name} secret file not found: {secret_path}")
+    mode = stat.S_IMODE(os.stat(secret_path).st_mode)
+    if mode & 0o077:
+        raise AuthError(
+            f"client {name} secret file is readable beyond its owner (mode {mode:04o})"
+        )
+    secret = secret_path.read_bytes().strip()
+    if len(secret) < 32:
+        raise AuthError(f"client {name} webhook secret is too short to be random")
+
+    start_from = str(spec.get("from", "now"))
+    if start_from not in ("now", "beginning"):
+        raise AuthError(f"client {name} has an unknown deliver.from: {start_from!r}")
+
+    return publish.Subscriber(name=name, url=url, events=wanted, secret=secret,
+                              start_from=start_from)
+
+
+def subscribers(registry: "Registry") -> list:
+    return [c.deliver for c in registry.clients if c.deliver is not None]
 
 
 def load(path: Optional[Path]) -> Registry:
@@ -115,7 +173,8 @@ def load(path: Optional[Path]) -> Registry:
         if token in tokens:
             raise AuthError("two clients share a token")
         scopes = frozenset(str(s) for s in entry.get("scopes", [READ]))
-        clients[name] = Client(name=name, scopes=scopes)
+        clients[name] = Client(name=name, scopes=scopes,
+                               deliver=_subscriber(name, entry.get("deliver")))
         tokens[token] = name
 
     if not clients:

@@ -7,9 +7,16 @@ dependencies = [
     "fastapi>=0.115",
     "uvicorn>=0.30",
     "pydantic>=2.9",
+    "httpx>=0.28",
 ]
 
 [project.optional-dependencies]
+# The box's inference front door. An extra, not a dependency: an instance that only serves
+# mail should not need a git checkout to start, and classifier.py imports it lazily so a
+# missing package reports "no model configured" rather than failing at import.
+classify = [
+    "sir-client @ git+https://github.com/ida314/stupid-inference-router.git#subdirectory=clients/python",
+]
 otel = [
     "opentelemetry-api>=1.44",
     "opentelemetry-sdk>=1.44",
