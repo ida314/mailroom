@@ -41,9 +41,14 @@ errors instead of silent divergence, and this service is a **pure reader of the 
 | `store.py` | schema, the cursor counter, the queries. Raw `sqlite3`. |
 | `index.py` | scan and reconcile. The only writer of derived state. |
 | `health.py` | is what we are serving actually current? |
-| `auth.py` | per-client bearer tokens from a 0400 file. |
+| `annotate.py` | `annotations.db`: labels, entities, provenance. The one non-derived store. |
+| `classify.py` | rules: `Facts` → labels. Pure, like `parse.py`. Versioned ruleset. |
+| `classifier.py` | the worker, and the only place `sir` is spoken to. |
+| `events.py` | the outbox, and the `Publisher` protocol a broker would implement. |
+| `publish.py` | webhook delivery: allow-list, signing, retry, dead-letter. |
+| `auth.py` | per-client bearer tokens, scopes and label grants, from a 0400 file. |
 | `api/` | FastAPI. `app.py` owns auth and the probes; `v1.py` is the contract. |
-| `cli.py` | `index · reindex · doctor · serve` |
+| `cli.py` | `index · reindex · classify · reclassify · doctor · sync · serve` |
 
 ## Commands
 
@@ -75,16 +80,28 @@ GET  /healthz                     constant; touches nothing
 GET  /readyz                      200/503; the checks map only when authenticated
 GET  /v1/status                   sync, index, clients, build
 GET  /v1/folders
-GET  /v1/messages?since=&limit=&folder=&state=      the poll
+GET  /v1/messages?since=&limit=&…  the poll, with composable filters (see below)
 GET  /v1/messages/{id}            or /v1/message?id=…  (the proxy-safe twin)
 GET  /v1/messages/{id}/raw        the original bytes, with ETag
 GET  /v1/messages/{id}/attachments/{part}
-GET  /v1/search?q=                FTS5; offset-paginated, not cursor-paginated
+GET  /v1/messages/{id}/annotations   labels, entities, and what decided them
+PUT  /v1/messages/{id}/labels/{label}     scope: annotate
+DELETE /v1/messages/{id}/labels/{label}   a soft delete; the row survives
+GET  /v1/labels                   the vocabulary, with live and withdrawn counts
+GET  /v1/search?q=                every filter plus date ordering; offset-paginated
 GET  /v1/threads/{thread_id}
+GET  /v1/events?since=            the outbox as a stream. A plain offset, not a cursor.
+GET  /v1/subscriptions            per-subscriber lag, failures, dead letters
+GET  /v1/annotations/runs         classification runs, verbatim
 PATCH /v1/messages/{id}/flags     {"add": ["seen"], "remove": [], "folder": "INBOX"}
 POST /v1/messages/{id}/move       {"to": "Archive"}
 POST /v1/sync                     ask for a sync now; 202, coalesces onto a run in flight
 GET  /v1/sync/runs                recent runs, verbatim
+
+Filters on /v1/messages and /v1/search, freely combined:
+  label= entity= folder= state= from= to= domain= from_domain= thread_id=
+  has_attachment= after= before= undated= q=
+Repeating one is OR; combining different ones is AND.
 ```
 
 `serve` runs mbsync on a timer by default and syncs once at startup, so a restart does not
@@ -153,8 +170,24 @@ prints those and every child inherits them) and never a build arg. mbsync reads 
 anyone but the owner can read it.
 
 ```json
-{"clients": [{"name": "job-tracker", "token": "…32+ bytes…", "scopes": ["read"]}]}
+{"clients": [
+  {"name": "job-tracker", "token": "…32+ bytes…", "scopes": ["read"]},
+  {"name": "finance-service", "token": "…", "scopes": ["read"], "labels": ["receipt"],
+   "deliver": {"url": "http://100.71.4.9:9310/hooks/email",
+               "events": ["email.classified"],
+               "secret_file": "/run/secrets/finance-webhook.key"}}
+]}
 ```
+
+`labels` restricts a client to messages carrying one of them — enforced in the query, not
+after it, so counts and cursors reflect only what that client may see. A message outside its
+view is a `404` identical to one that never existed; a `403` would confirm the message is
+there, and existence is what the restriction protects. Omitting `labels` means unrestricted,
+which is what every client that predates this does.
+
+Scopes are separate from that: `read`, `annotate` (write labels — reaches nothing upstream)
+and `write` (flags and moves — reaches the mail server). A classifier gets `read` and
+`annotate` and therefore cannot move mail.
 
 One token per consumer, so revocation is granular. Scopes from day one — a consumer that
 only reads gets `read` only. Bind to loopback and reach it over the tailnet.
@@ -168,6 +201,39 @@ can destroy real mail on the server and must never be used here.
 - index + read API + auth — **done**
 - the daemon owns mbsync — **done**
 - raw, attachments, search, threads — **done**
-- writes via `imapwrite.py` — **done** (flags and move; local tags still to come)
+- writes via `imapwrite.py` — **done** (flags and move)
+- composable filters on the poll and on search — **done**
+- labels and entities in `annotations.db` — **done**
+- classification: rules, then the local model behind `sir` — **done**, rules untuned
+- the event outbox and webhook delivery — **done**
+- label-scoped client access — **done**
 - container, quadlet, OpenTelemetry
-- `docs/consumers.md` — the migration guide for job-tracker
+
+Nothing above has yet seen real mail. The classification rules in particular are a first
+draft: the keyword and sender-domain heuristics need a real mailbox to tune against, and
+until the mbsync spike happens there is none.
+
+## What it knows about a message
+
+Beyond the parsed headers, bodies and attachments, each message carries reusable metadata
+that any consumer can filter on rather than re-derive:
+
+```
+GET /v1/messages?label=receipt&has_attachment=true&after=2026-01-01
+GET /v1/messages?domain=amazon.com
+GET /v1/messages?entity=domain:github.com
+```
+
+Deliberately **not** `/finance/get-receipts`. If several unrelated services could plausibly
+care about a property of an email, it belongs here; if it describes what one service wants
+to *do* with the email, it belongs in that service.
+
+Labels come from two places. Deterministic rules run at classification time and are certain
+by construction — a `+receipt` plus-address, a `List-Id`, a PDF part. Anything they do not
+settle goes to the box's own model through `sir`, with a strict JSON schema and a closed
+label vocabulary. `sir` is **not a dependency**: a message the model has not reached is
+`pending`, not unlabelled, and every read endpoint works with no inference at all.
+
+Labels live in `annotations.db`, which `reindex` never touches. That is what keeps
+`index.db` disposable — a GPU-derived label cannot be reconstructed from the Maildir, so it
+does not live in the database with the rebuild button.

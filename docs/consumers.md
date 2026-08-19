@@ -12,6 +12,12 @@ GET /v1/messages?since=<cursor>&limit=100&include_body=true
 Authorization: Bearer <your token>
 ```
 
+> **`include_body` on this endpoint did not exist until recently.** It was documented here
+> from the first version and silently ignored by the service — FastAPI drops an unknown
+> query parameter without comment, so a consumer following this page got summaries with no
+> `body_text` and no way to tell that from an empty message. It works now, and it defaults
+> to `false`.
+
 You keep a cursor in your own database, hand it back next time, and process what comes.
 That is the whole protocol.
 
@@ -137,3 +143,160 @@ while True:
   and sorts last; dropping it would lose exactly the mail you most wanted to catch.
 - **`flags` may be ahead of the mailbox.** If `flags_pending` is true, someone set a flag
   that the mail server accepted but this copy has not pulled back down yet.
+
+
+## Filtering
+
+`/v1/messages` takes composable filters. They narrow the stream; they never reorder it,
+which is why they are safe to combine with a cursor.
+
+| parameter | repeatable | meaning |
+|---|---|---|
+| `folder` | yes (OR) | in any of these folders, *including* ones it has left |
+| `state` | no | `all` \| `present` \| `deleted` |
+| `label` | yes (OR) | carries any of these labels, *including* ones withdrawn |
+| `entity` | yes (OR) | `type:value`, e.g. `domain:amazon.com` |
+| `from`, `to` | yes (OR) | exact address match |
+| `domain` | yes (OR) | any address on the message is at this domain |
+| `from_domain` | yes (OR) | the *sender* is at this domain |
+| `thread_id` | yes (OR) | |
+| `has_attachment` | no | stricter than the `has_attachments` field — see below |
+| `after`, `before` | no | ISO day, ISO datetime, or epoch seconds |
+| `undated` | no | `include` (default) \| `exclude` \| `only` |
+| `q` | no | FTS5 over subject, addresses and body |
+
+**Repeating one parameter is OR; combining different ones is AND.** `?label=receipt&label=invoice`
+is "either"; `?label=receipt&domain=amazon.com` is "both".
+
+**Undated mail is included by default.** A message whose `Date` header could not be parsed
+has `sent_ts: null`, and `sent_ts >= X` is null for it — so a naive date filter would drop
+exactly the mail most worth catching. `after`/`before` keep it; say `undated=exclude` if you
+genuinely want it gone. (The older `since_date`/`until_date` on `/v1/search` do drop it.
+They are kept unchanged because changing what an existing query means would be a `/v2`
+change.)
+
+**`has_attachment=true` is narrower than the `has_attachments` field.** The field counts
+every MIME part that is not the body, which includes the tracking pixel in most HTML
+newsletters. The filter requires a real attachment disposition or a filename with no
+content-id.
+
+**Three things `q` cannot promise.** `folder=` and `label=` deliver a message that *stops*
+matching, because a departure leaves a tombstone behind. There is no tombstone for "used to
+match this text", so a message whose bytes change under a stable Message-ID can leave a
+`q=`-filtered stream silently. Use `q=` to narrow, not to subscribe.
+
+**`/v1/search` takes every filter above plus date ordering**, offset-paginated. `q` is
+optional there, so it answers "everything matching these filters, newest first" — the
+question a cursor stream deliberately cannot answer.
+
+## Labels
+
+Labels are the reusable half of what this service knows: `receipt`, `newsletter`,
+`automated`, `has-pdf`. They come from deterministic rules where the evidence is a fact
+(a `+receipt` plus-address, a `List-Id`, a PDF attachment) and from a local model where it
+is a judgement. Confidence and provenance travel with each one.
+
+Three fields on every message, and the distinction between two of them matters:
+
+- `labels` — live label names. **`null` means the label store could not be read**, `[]`
+  means the message genuinely carries none. Do not collapse them.
+- `annotations` — every label including withdrawn ones, with `source`, `confidence`,
+  `origin` and `removed_at`.
+- `classification` context lives on `/v1/status`.
+
+**A label filter never returns an empty page for a missing label store.** It returns
+`503 annotations_unavailable`. An empty page there would assert "there are no receipts",
+which is a claim about the mailbox rather than about a file that would not open.
+
+**Check the classification warnings before trusting an empty label page.** Same rule as
+`sync.state`, one layer up:
+
+```python
+page = get("/v1/messages", params={"label": "receipt", "since": cursor})
+codes = {w["code"] for w in page["warnings"]}
+if "classification_backlog" in codes or "classification_failing" in codes:
+    # Messages are waiting to be classified. This is not "no receipts".
+    ...
+```
+
+**A label change moves the message in the cursor stream**, so polling finds it. A message
+that loses a label is redelivered too, still matching `?label=`, with the label absent from
+`labels` and present in `annotations` with `removed_at` set — the same shape as a folder it
+has left.
+
+## Events
+
+Polling is still the guaranteed path. Webhooks are an optimisation on top of it.
+
+`GET /v1/events?since=<offset>` is the log as a stream. **`since` here is a plain integer
+offset, not a cursor token, and it is a different sequence from the message cursor.** The
+event log is append-only and never renumbered, so it needs no epoch — but do not feed one
+sequence to the other.
+
+Three types: `email.received`, `email.updated`, `email.classified`. A deletion is
+`email.updated` carrying `state: "deleted"`, matching the rule that a tombstone is a 200
+rather than a 404.
+
+To be pushed instead, add a `deliver` block to your entry in `clients.json`:
+
+```json
+{"name": "finance-service", "token": "…", "scopes": ["read"], "labels": ["receipt"],
+ "deliver": {"url": "http://100.71.4.9:9310/hooks/email",
+             "events": ["email.classified"],
+             "secret_file": "/run/secrets/finance-webhook.key",
+             "from": "now"}}
+```
+
+Each event is one POST. Verify it:
+
+```python
+ts = request.headers["X-EmailTracker-Timestamp"]
+expected = "v1=" + hmac.new(secret, f"{ts}.".encode() + raw_body, hashlib.sha256).hexdigest()
+if not hmac.compare_digest(request.headers["X-EmailTracker-Signature"], expected):
+    return 401
+if abs(time.time() - int(ts)) > 300:
+    return 401                      # the timestamp is inside the signature for this reason
+```
+
+**The payload is a notification, not the message.** It carries `event`, `event_id`,
+`occurred_at`, `email_id`, `cursor_seq`, `state`, `change_kind` and `labels` — no subject,
+no addresses, no body. Fetch `/v1/messages/{id}` with your own token if you want content;
+that also means a webhook can never hand you something the read path would have refused.
+
+**Delivery is at-least-once, and `event_id` is derived** from the change rather than random,
+so the same change hashes the same way every time it is sent — including when you also see
+it through the poll. Dedupe on it. Answer 2xx only after you have durably handled the
+event; a non-2xx means it is sent again, which is the intended behaviour and not a bug.
+
+A permanent failure (any 4xx, or a redirect — which is never followed) dead-letters that one
+event and moves on, rather than blocking everything behind it. `GET /v1/subscriptions` shows
+your `lag`, `consecutive_failures` and `dead_letters`.
+
+## Scoped access
+
+A client may be restricted to labels:
+
+```json
+{"name": "finance-service", "token": "…", "scopes": ["read"], "labels": ["receipt"]}
+```
+
+Omit `labels` and the client sees everything, which is what every existing client does.
+
+For a restricted client:
+
+- Every endpoint is filtered in the query, not afterwards — counts, `has_more` and the
+  cursor stream all reflect only what you may see.
+- **A message outside your view is a `404`, byte-identical to one that never existed.** A
+  403 would confirm it is there, and existence is what the restriction protects.
+- Asking for a label outside your grant is `403 label_not_permitted`, listing what you do
+  hold. That is not an empty page, because an empty page would be a false statement.
+- Your cursor still advances past messages you were denied, so it never stalls.
+- **You will usually receive `email.classified` for a message and never `email.received`** —
+  at the moment it arrived, nobody yet knew whether it matched your labels.
+- One thing this does *not* hide: the size of the jumps in your cursor lets you infer the
+  *rate* of mail you cannot see. Closing that needs a per-client cursor space, which is not
+  worth its failure modes at this scale.
+
+Scopes are separate from label grants: `read`, `annotate` (write labels — touches nothing
+upstream), and `write` (flags and moves — reaches the mail server). A classifier gets
+`["read", "annotate"]` and cannot move mail.
