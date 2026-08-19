@@ -1,0 +1,97 @@
+"""The application: liveness, readiness, auth wiring, and the version routers.
+
+`/healthz` and `/readyz` are deliberately unversioned and unauthenticated. They exist for
+systemd and podman healthchecks, not for consumers — an orchestrator probe must not break
+when the API version moves, and must not need a credential to run.
+"""
+
+from __future__ import annotations
+
+import time
+from pathlib import Path
+from typing import Optional
+
+from fastapi import FastAPI, Request
+from fastapi.exceptions import HTTPException as _HTTPException
+from fastapi.responses import JSONResponse
+
+from .. import __version__, auth, config, health, store
+from . import v1
+
+
+def create_app(
+    db_path: Optional[Path] = None,
+    maildir: Optional[Path] = None,
+    clients_file: Optional[Path] = None,
+) -> FastAPI:
+    app = FastAPI(
+        title="email-tracker",
+        version=__version__,
+        description="The one service on this box that holds IMAP credentials.",
+        docs_url=None,       # no UI
+        redoc_url=None,
+    )
+
+    app.state.version = __version__
+    app.state.started_at = time.monotonic()
+    app.state.maildir = maildir if maildir is not None else config.MAILDIR
+    app.state.db_path = Path(db_path or config.DB_PATH)
+    # The writer connection: created once, used by the sync worker and by startup. HTTP
+    # handlers never touch it — they get their own per-thread reader.
+    app.state.conn = store.connect(app.state.db_path)
+    app.state.clients = auth.load(
+        clients_file if clients_file is not None else config.API_TOKENS_FILE
+    )
+
+    app.add_exception_handler(_HTTPException, http_exception_handler)
+    app.include_router(v1.router)
+
+    @app.exception_handler(Exception)
+    async def _unhandled(request: Request, exc: Exception) -> JSONResponse:
+        # Nothing about a message may reach an error payload — not a subject, not an
+        # address. The type name is enough to correlate with a span.
+        return JSONResponse(
+            status_code=500,
+            content={"error": {"code": "internal_error",
+                               "message": type(exc).__name__, "detail": {}}},
+        )
+
+    @app.get("/healthz", include_in_schema=False)
+    async def healthz() -> dict:
+        """Constant, and it touches nothing.
+
+        Answered before any database work so that an orchestrator poll can never be turned
+        into the 500 page, and adds no load at whatever interval the probe runs.
+        """
+        return {"status": "ok"}
+
+    @app.get("/readyz", include_in_schema=False)
+    async def readyz(request: Request) -> JSONResponse:
+        ready, checks = health.readiness(
+            store.reader(app.state.db_path),
+            app.state.maildir,
+            uptime_seconds=time.monotonic() - app.state.started_at,
+        )
+        body: dict = {"status": "ready" if ready else "not_ready"}
+        # The check map names folders and paths, so it is only returned to something that
+        # authenticated. An unauthenticated probe still gets the verdict it needs.
+        try:
+            app.state.clients.authenticate(request.headers.get("authorization"))
+            body["checks"] = checks
+        except auth.AuthError:
+            pass
+        return JSONResponse(status_code=200 if ready else 503, content=body)
+
+    return app
+
+
+def _error_body(detail) -> dict:
+    if isinstance(detail, dict) and "code" in detail:
+        return {"error": detail}
+    return {"error": {"code": "error", "message": str(detail), "detail": {}}}
+
+
+
+async def http_exception_handler(request: Request, exc: _HTTPException) -> JSONResponse:
+    """Every non-2xx wears the same envelope, so a consumer parses one shape."""
+    return JSONResponse(status_code=exc.status_code, content=_error_body(exc.detail))

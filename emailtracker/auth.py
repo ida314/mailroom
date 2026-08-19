@@ -1,0 +1,119 @@
+"""Who may call this service, and what they may do.
+
+This is a read *and* write gateway to the mailbox that receives password-reset mail for
+every account this user owns, so "bind it to the tailnet and trust the network" is not
+sufficient on its own: any code execution in any container on the host, and any device on
+the tailnet, would then own the mailbox. Two cheap layers instead — a loopback bind, and a
+per-client bearer token.
+
+Tokens live in a 0400 JSON file whose path is configured; the value is never an
+environment variable, because `podman inspect` prints those and children inherit them.
+
+    {"clients": [{"name": "job-tracker", "token": "...", "scopes": ["read"]}]}
+
+One token per consumer, so revocation is granular and `/v1/status` can report which client
+last polled and how far behind it is — by *name*. The token itself is never logged, never
+returned, and never used as a span or metric attribute.
+"""
+
+from __future__ import annotations
+
+import hmac
+import json
+import os
+import stat
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Optional
+
+READ = "read"
+WRITE = "write"
+
+
+@dataclass(frozen=True)
+class Client:
+    name: str
+    scopes: frozenset[str]
+
+    def may(self, scope: str) -> bool:
+        return scope in self.scopes
+
+
+class AuthError(Exception):
+    pass
+
+
+class Registry:
+    """The clients this service will answer to.
+
+    Loaded once at startup. A change to the file is a restart, deliberately: reloading
+    credentials from disk on every request turns a file-permission mistake into a live
+    authentication bypass rather than something that fails at boot where you can see it.
+    """
+
+    def __init__(self, clients: dict[str, Client], tokens: dict[str, str]):
+        self._clients = clients
+        self._tokens = tokens  # token -> client name
+
+    @property
+    def names(self) -> list[str]:
+        return sorted(self._clients)
+
+    @property
+    def empty(self) -> bool:
+        return not self._clients
+
+    def authenticate(self, header: Optional[str]) -> Client:
+        if not header or not header.lower().startswith("bearer "):
+            raise AuthError("missing bearer token")
+        presented = header.split(None, 1)[1].strip()
+        # Compared against every known token with a constant-time comparison, so the
+        # rejection cannot be timed to recover a prefix.
+        matched: Optional[str] = None
+        for token, name in self._tokens.items():
+            if hmac.compare_digest(token, presented):
+                matched = name
+        if matched is None:
+            raise AuthError("unknown token")
+        return self._clients[matched]
+
+
+def load(path: Optional[Path]) -> Registry:
+    """Read the client file. Refuses a file anyone but its owner can read."""
+    if path is None:
+        raise AuthError(
+            "no client file configured; set EMAILTRACKER_CLIENTS_FILE"
+        )
+    if not path.exists():
+        raise AuthError(f"client file not found: {path}")
+
+    mode = stat.S_IMODE(os.stat(path).st_mode)
+    if mode & 0o077:
+        raise AuthError(
+            f"client file {path} is readable beyond its owner (mode {mode:04o}); "
+            "chmod 400 it"
+        )
+
+    try:
+        payload = json.loads(path.read_text())
+    except ValueError as exc:
+        raise AuthError(f"client file is not valid JSON: {exc}") from exc
+
+    clients: dict[str, Client] = {}
+    tokens: dict[str, str] = {}
+    for entry in payload.get("clients", []):
+        name = str(entry.get("name", "")).strip()
+        token = str(entry.get("token", "")).strip()
+        if not name or not token:
+            raise AuthError("every client needs a name and a token")
+        if len(token) < 32:
+            raise AuthError(f"token for {name} is too short to be random")
+        if token in tokens:
+            raise AuthError("two clients share a token")
+        scopes = frozenset(str(s) for s in entry.get("scopes", [READ]))
+        clients[name] = Client(name=name, scopes=scopes)
+        tokens[token] = name
+
+    if not clients:
+        raise AuthError("client file defines no clients")
+    return Registry(clients, tokens)
